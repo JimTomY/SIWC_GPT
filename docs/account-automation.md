@@ -55,8 +55,10 @@ docker run --rm --network host \
   `test_codex_headers_carry_stable_session_id_for_prompt_cache`。
   部署后经网关复测（3.8k 前缀）：responses 第二次与 chat 均 `cached_tokens=3712`，修复生效。
 - 额度含义：codex 长上下文 agent 场景命中后前缀按缓存价计量；siwc 全价。
-  选型已 codex 优先（`open_upstream()`：codex 组在前、组内粘性、siwc 兜底），
-  压缩会话历史仍是主要省额度手段。
+  [会话路由](../README.md#pi-与会话路由)在网关本地用 `prompt_cache_key` 等标识绑定账号，
+  与上游缓存使用的 `session_id` 头相互独立。新会话优先 Codex，已回退 SIWC 的会话不主动切回。
+  跨组织换号时，上游可能在 `input_transformations` 中以 `organization_mismatch` 移除加密推理项，
+  即使新旧账号都是 Codex 或都是 SIWC。请求仍可能成功；不要把 HTTP 200 当作推理已被保留的证据。
 
 复测工具：
 

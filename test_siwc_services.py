@@ -90,6 +90,56 @@ class ServiceTests(unittest.TestCase):
         if os.name != 'nt':
             self.assertEqual((self.data / 'credentials.json').stat().st_mode & 0o777, 0o600)
 
+    def gateway_post(self, **config):
+        port, _ = self.start_service('siwc_gateway.py', 'SIWC_HOST', 'SIWC_PORT', '/health', **config)
+        key = self.run_cli('siwc_gateway.py', 'key', SIWC_PORT=str(port)).stdout.strip()
+
+        def post(path, body=None, length=None):
+            headers = {'Authorization': 'Bearer ' + key}
+            if length is not None:
+                # Rejections must happen before reading the (possibly very large) body.
+                headers['Content-Length'] = str(length)
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=8)
+            try:
+                conn.request('POST', path, body=body, headers=headers)
+                res = conn.getresponse()
+                return res.status, json.loads(res.read())['error']
+            finally:
+                conn.close()
+        return post
+
+    def test_inference_allows_more_than_20_mib_but_admin_does_not(self):
+        post = self.gateway_post()
+        mib = 1024 * 1024
+        # Valid request: reaching the empty account pool proves it passed the body limit.
+        body = b'{"model":"test","input":"' + b'a' * (20 * mib) + b'"}'
+        status, err = post('/v1/responses', body)
+        self.assertEqual((status, err['type']), (503, 'no_accounts'))
+        self.assertEqual(post('/accounts/import', length=len(body))[0], 413)
+        status, err = post('/v1/responses', length=128 * mib + 1)
+        self.assertEqual(status, 413)
+        self.assertIn('128 MiB', err['message'])
+
+    def test_custom_inference_limit_inclusive_on_both_routes(self):
+        post = self.gateway_post(SIWC_MAX_REQUEST_MIB='1')
+        body = b'{}'.ljust(1024 * 1024)
+        for path in ('/v1/responses', '/v1/chat/completions'):
+            with self.subTest(path=path):
+                self.assertEqual(post(path, body)[0], 400)  # Missing input/model, not 413.
+                self.assertEqual(post(path, length=len(body) + 1)[0], 413)
+                self.assertEqual(post(path, length=-1)[0], 400)
+
+    def test_zero_disables_only_inference_limit(self):
+        post = self.gateway_post(SIWC_MAX_REQUEST_MIB='0')
+        body = b'{}'.ljust(20 * 1024 * 1024 + 1)
+        self.assertEqual(post('/v1/chat/completions', body)[0], 400)
+        self.assertEqual(post('/accounts/import', length=len(body))[0], 413)
+
+    def test_negative_inference_limit_rejected(self):
+        result = self.run_cli('siwc_gateway.py', 'serve', SIWC_MAX_REQUEST_MIB='-1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('SIWC_MAX_REQUEST_MIB', result.stderr)
+
     def test_proxy_health_and_authentication(self):
         key = 'test-proxy-fixture'
         auth = {'Proxy-Authorization': f'Bearer {key}'}
