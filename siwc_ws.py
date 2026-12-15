@@ -159,10 +159,10 @@ def validate_create(body, previous, config):
 
 
 def authorized(gw, account, session, credential):
-    with gw.LOCK:
-        return (gw.available(account, gw.now(), MODEL) and account.get('expires_at', 0) > gw.now() + 5
-                and any(a is account for a in gw.STATE['accounts']) and gw.ROUTES.owns(session)
-                and session.account_id == account['id'] and credential == identity(account))
+    # Caller holds gw.LOCK across validation and the reservation for this create.
+    return (gw.available(account, gw.now(), MODEL) and account.get('expires_at', 0) > gw.now() + 5
+            and any(a is account for a in gw.STATE['accounts']) and gw.ROUTES.owns(session)
+            and session.account_id == account['id'] and credential == identity(account))
 
 
 def identity(account):
@@ -284,10 +284,15 @@ def relay(client, gw, headers):
                                 return
                         if route.key != session.key:
                             raise ValueError('changed session')
-                        if time.monotonic() - started >= MAX_AGE or not authorized(gw, account, session, credential):
+                        # Count each create, including deltas, not the lifetime of the socket.
+                        with gw.LOCK:
+                            if time.monotonic() - started < MAX_AGE and authorized(gw, account, session, credential):
+                                routes = gw.ROUTES
+                                routes.track(session, account['id'], 1)
+                                busy = True
+                        if not busy:
                             client.send_json({'type': 'siwc.ws.unavailable'})
                             return
-                        busy = True
                         started_response = False
                         delta = 'previous_response_id' in body
                         previous = None
@@ -333,7 +338,9 @@ def relay(client, gw, headers):
                         if success and response.get('status') == 'completed' and isinstance(response.get('id'), str):
                             previous = response['id']
                         gw.log.info('WS responses model=%s acct=%s delta=%s terminal=%s', MODEL, account['id'], delta, kind)
-                        busy = False
+                        with gw.LOCK:
+                            routes.track(session, account['id'], -1)
+                            busy = False
                         deadline = min(time.monotonic() + IDLE, started + MAX_AGE)
                         if not success:
                             before_response = (not started_response and kind == 'error' and not response
@@ -342,6 +349,9 @@ def relay(client, gw, headers):
                             return
                         client.send_json(event)
     finally:
+        if busy:  # Disconnect, timeout, failed send or invalid event before a terminal frame.
+            with gw.LOCK:
+                routes.track(session, account['id'], -1)
         if upstream:
             upstream.close()
 

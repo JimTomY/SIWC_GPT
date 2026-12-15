@@ -54,8 +54,8 @@ import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import Counter, OrderedDict
-from dataclasses import dataclass
+from collections import Counter, OrderedDict, defaultdict
+from dataclasses import dataclass, field
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from http.client import IncompleteRead
@@ -295,6 +295,11 @@ class SessionRoute:
     upstream: str | None = None
     single_attempt: bool = False
 
+    @property
+    def digest(self):
+        # Strip the auto/explicit routing prefix when counting physical account load.
+        return self.key[-32:] if self.key else None
+
 
 def session_route(body, headers=None):
     headers = headers or {}
@@ -373,13 +378,46 @@ def available(a, stamp, model=None):
             and quota_until(a, model) <= stamp)
 
 
+def quota_pressure(a, stamp):
+    """Prefer headroom in the tighter window, then in the short window. Unknown isn't zero."""
+    quota = a.get("quota") if a["type"] == "codex" else None
+    summary = quota.get("summary") if isinstance(quota, dict) else None
+    unknown = (100, 100, 100)
+    if not isinstance(summary, dict):
+        return unknown
+    checked = reset_time(quota.get("checked_at"))
+    if checked and checked + 2 * QUOTA_EVERY < stamp:
+        return unknown
+    used = {}
+    for name in ("primary", "secondary"):
+        window = summary.get(name)
+        if not isinstance(window, dict):
+            continue
+        reset = reset_time(window.get("reset_at") or window.get("resets_at"))
+        pct = window.get("used_percent")
+        if (not reset or reset > stamp) and type(pct) in (int, float) and 0 <= pct <= 100:
+            used[name] = pct
+    peak = max(used.values(), default=100)
+    return (peak, used.get("primary", peak), used.get("secondary", peak))
+
+
+@dataclass
+class AccountLoad:
+    bound: set = field(default_factory=set)
+    active: set = field(default_factory=set)
+    in_flight: int = 0
+    last_used: float = -1
+
+
 class SessionRoutes:
     """Process-local, bounded affinity. Call under LOCK; never keep account objects or prompts."""
 
-    def __init__(self, capacity=4096, ttl=24 * 3600):
+    def __init__(self, capacity=4096, ttl=24 * 3600, active_window=300):
         self.capacity = capacity
         self.ttl = ttl
+        self.active_window = active_window
         self.bindings = OrderedDict()
+        self.in_flight = Counter()
 
     def owns(self, route):
         return self.bindings.get(route.key) is route
@@ -396,27 +434,59 @@ class SessionRoutes:
         if len(self.bindings) > self.capacity:
             self.bindings.popitem(last=False)
 
-    def order(self, route, accounts, model=None):
-        cutoff = time.monotonic() - self.ttl
-        while self.bindings and next(iter(self.bindings.values())).last_used <= cutoff:
+    def track(self, route, acct_id, delta):
+        # Each request owns its count even if another request replaces its reservation.
+        key = (acct_id, route.digest if route else None)
+        self.in_flight[key] += delta
+        if not self.in_flight[key]:
+            del self.in_flight[key]
+        if route and self.owns(route) and route.account_id == acct_id:
+            self.bind(route, acct_id)
+
+    def loads(self):
+        tick = time.monotonic()
+        while self.bindings and next(iter(self.bindings.values())).last_used <= tick - self.ttl:
             self.bindings.popitem(last=False)
+        loads = defaultdict(AccountLoad)
+        # Pins are per route, but all routes consume the same physical account's quota.
+        for r in self.bindings.values():
+            load = loads[r.account_id]
+            digest = r.digest
+            load.bound.add(digest)
+            load.last_used = max(load.last_used, r.last_used)
+            if r.last_used > tick - self.active_window:
+                load.active.add(digest)
+        for (acct_id, digest), count in self.in_flight.items():
+            load = loads[acct_id]
+            load.in_flight += count
+            if digest is not None:
+                load.active.add(digest)
+        return loads
+
+    def order(self, route, accounts, model=None):
         stamp = now()
         pool = [a for a in accounts if (not route.upstream or a["type"] == route.upstream)
                 and available(a, stamp, model)]
         if not pool or route.key is None:
             return pool
+        loads = self.loads()
         previous = self.bindings.get(route.key)
         pinned = previous.account_id if previous else None
         # A first explicit selection may reuse a healthy auto binding of that type.
         # Keep distinct reservations so a forced route cannot hijack the auto session.
         if previous is None:
-            digest = route.key[-32:]
+            digest = route.digest
             candidate = self.bindings.get(digest if route.upstream else b"codex" + digest)
             if candidate and any(a["id"] == candidate.account_id for a in pool):
                 pinned = candidate.account_id
-        loads = Counter(r.account_id for r in self.bindings.values() if r.upstream == route.upstream)
-        # A healthy SIWC fallback beats a recovered Codex for this session only.
-        pool.sort(key=lambda a: (a["id"] != pinned, a["type"] != "codex", loads[a["id"]]))
+
+        def rank(a):
+            # Keep a healthy pin (even SIWC). Only new placements compete for idle accounts.
+            load = loads[a["id"]]
+            return (a["id"] != pinned, a["type"] != "codex", load.in_flight, len(load.active),
+                    quota_pressure(a, stamp), load.last_used)
+
+        pool.sort(key=rank)
         # Reserve before I/O so simultaneous first turns agree, even for different models.
         self.bind(route, pool[0]["id"])
         return pool
@@ -463,8 +533,9 @@ def remove_account(acct_id):
                 break
 
 
-def acct_summary(a):
+def acct_summary(a, loads=None):
     with LOCK:
+        load = (ROUTES.loads() if loads is None else loads)[a["id"]]
         models, source = account_catalog(a, STATE["accounts"])
         return {
             "id": a["id"],
@@ -481,6 +552,9 @@ def acct_summary(a):
             "models_count": len(models),
             "models_source": source,
             "models": [m.get("slug") or m.get("id") for m in models],
+            "active_sessions": len(load.active),
+            "bound_sessions": len(load.bound),
+            "in_flight": load.in_flight,
             "requests": a.get("requests", 0),
             "successes": a.get("successes", 0),
             "failures": a.get("failures", 0),
@@ -1091,6 +1165,32 @@ def account_order(session, model=None):
         return order
 
 
+class TrackedResponse:
+    """Transfer the HTTP request's load to the reader until SSE/JSON consumption ends."""
+
+    def __init__(self, resp, routes, session, acct_id):
+        self.resp = resp
+        self.routes = routes
+        self.session = session
+        self.acct_id = acct_id
+
+    def __iter__(self):
+        return iter(self.resp)
+
+    def __getattr__(self, name):
+        return getattr(self.resp, name)
+
+    def close(self):
+        with LOCK:
+            routes, self.routes = self.routes, None
+        if routes is not None:
+            try:
+                self.resp.close()
+            finally:
+                with LOCK:
+                    routes.track(self.session, self.acct_id, -1)
+
+
 def open_upstream(payload, session=None, *, compact=False):
     if session is None:
         session = session_route(payload)
@@ -1106,8 +1206,16 @@ def open_upstream(payload, session=None, *, compact=False):
     data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     last_err = "no usable accounts (all disabled or cooling down)"
     tried = 0
-    for a in order:
+    while order:
         with LOCK:
+            # A failed attempt can outlast a concurrent reservation. Re-rank only untried accounts.
+            if session and ROUTES.owns(session) and session.account_id != order[0]["id"]:
+                current_ids = {id(a) for a in STATE["accounts"]}
+                remaining = [a for a in order if id(a) in current_ids]
+                order = ROUTES.order(session, remaining, payload.get("model"))
+                if not order:
+                    break
+            a = order.pop(0)
             if not available(a, now(), payload.get("model")) or not any(x is a for x in STATE["accounts"]):
                 continue
         if not (a.get("tokens") or {}).get("access_token") and not (a.get("tokens") or {}).get("refresh_token"):
@@ -1124,6 +1232,10 @@ def open_upstream(payload, session=None, *, compact=False):
             headers.update({"Content-Type": "application/json",
                             "Accept": "application/json" if compact else "text/event-stream"})
             base = CODEX_API if a["type"] == "codex" else API_BASE
+            resp = None
+            with LOCK:
+                routes = ROUTES
+                routes.track(session, a["id"], 1)
             try:
                 req = urllib.request.Request(base + ("/responses/compact" if compact else "/responses"), data=data,
                                              headers=headers, method="POST")
@@ -1187,6 +1299,11 @@ def open_upstream(payload, session=None, *, compact=False):
                 set_cooldown(a, 15, f"network: {e}")
                 last_err = f"{a['id']}: network {e}"
                 break
+            finally:
+                if resp is None:
+                    with LOCK:
+                        routes.track(session, a["id"], -1)
+            resp = TrackedResponse(resp, routes, session, a["id"])
             # After a response opens, local bookkeeping errors must never replay the POST.
             try:
                 with LOCK:
@@ -1713,6 +1830,7 @@ function render(d){
         <dt>Token 到期</dt><dd><b data-exp title="${fmtTime(a.expires_at)}"></b></dd>
         <dt>最近续期</dt><dd>${fmtTime(a.last_refresh)}</dd>
         <dt>模型目录</dt><dd>${fmtNum(a.models_count)}${source?" · "+source:""}</dd></dl>
+      <div class="stats kv" title="活跃：近 5 分钟使用或仍在推理。同一会话在本账号内去重。"><div><b>${fmtNum(a.active_sessions)}</b>活跃会话</div><div><b>${fmtNum(a.bound_sessions)}</b>绑定合计</div><div><b>${fmtNum(a.in_flight)}</b>推理中</div></div>
       <div class="stats kv"><div><b>${fmtNum(a.requests)}</b>请求</div><div><b>${fmtNum(a.successes)}</b>成功</div><div><b>${fmtNum(a.failures)}</b>失败</div></div>
       ${a.last_error?`<p class="err">最近错误：${esc(a.last_error)}</p>`:""}
       <div class="row"><button data-act="refresh"${busy}>强制续期</button>
@@ -2007,8 +2125,9 @@ class Handler(BaseHTTPRequestHandler):
                 stream_chat(self, model, resp,
                             bool((body.get("stream_options") or {}).get("include_usage")), a, session)
             except (ConnectionError, TimeoutError):
-                resp.close()
                 return
+            finally:
+                resp.close()  # Also covers failures while writing the initial headers/chunk.
             log.info("chat model=%s acct=%s stream=1 dur=%.1fs", model, a["id"], now() - t0)
         else:
             try:
@@ -2111,8 +2230,9 @@ class Handler(BaseHTTPRequestHandler):
 
 def status_obj():
     with LOCK:
+        loads = ROUTES.loads()
         return {"service": "siwc-gateway", "bind": f"{BIND_HOST}:{PORT}", "time": now(),
-                "accounts": [acct_summary(a) for a in STATE["accounts"]],
+                "accounts": [acct_summary(a, loads) for a in STATE["accounts"]],
                 "pending_logins": len(STATE.get("pending_logins", {}))}
 
 
@@ -2180,12 +2300,13 @@ def aggregate_catalog(accts):
 
 def admin_status():
     with LOCK:
+        loads = ROUTES.loads()
         accts = list(STATE["accounts"])
         return {
             "service": "siwc-gateway", "bind": f"{BIND_HOST}:{PORT}",
             "proxy": f"{PROXY_HOST}:{PROXY_PORT}", "time": now(),
             "pending_logins": len(STATE.get("pending_logins", {})),
-            "accounts": [dict(acct_summary(a),
+            "accounts": [dict(acct_summary(a, loads),
                               client_id=a.get("client_id"),
                               models_fetched_at=a.get("models_fetched_at", 0),
                               rate_limits=a.get("rate_limits"),
