@@ -156,7 +156,7 @@ class WebSocketLoadTests(unittest.TestCase):
         with ws.fixture(codex_count=2) as (port, provider, accounts):
             peer = ws.open_client(port)
             try:
-                peer.send_json(ws.body())
+                peer.send_json(ws.body(service_tier='priority'))
                 next(e for e in ws.messages(peer) if e['type'] == 'response.completed')
                 with gw.LOCK:
                     pin = next(iter(gw.ROUTES.bindings.values()))
@@ -170,16 +170,25 @@ class WebSocketLoadTests(unittest.TestCase):
                     return original(*args)
 
                 with patch.object(ws.transport, 'record', side_effect=during):
-                    peer.send_json(ws.body(previous_response_id='resp_1'))
+                    peer.send_json(ws.body(previous_response_id='resp_1', service_tier='priority'))
                     next(e for e in ws.messages(peer) if e['type'] == 'response.completed')
                 self.assertEqual(seen, [1])
+                usage = gw.admin_status()['usage_5h']
+                self.assertEqual(usage['channels']['codex:ws_full']['responses'], 1)
+                self.assertEqual(usage['channels']['codex:ws_delta']['cached_tokens'], 1024)
+                self.assertEqual(usage['overall']['same']['responses'], 1)
+                self.assertEqual(usage['tiers']['codex:priority:none']['responses'], 2)
+                totals = gw.admin_status()['usage_total']
+                self.assertEqual(totals['overall']['total']['total_tokens'], 2406)
+                self.assertEqual(totals['accounts'][accounts[0]['id']]['cached_tokens'], 2048)
+                self.assertEqual(totals['channels']['codex:ws_delta']['uncached_tokens'], 176)
                 self.assertEqual(gw.acct_summary(accounts[0])['active_sessions'], 1)
                 self.assertFalse(gw.ROUTES.in_flight)
                 self.assertEqual(len(provider.connections), 1)
                 other = gw.session_route({'prompt_cache_key': 'other'})
                 self.assertIs(gw.account_order(other)[0], accounts[1])
                 provider.break_after_send = True
-                peer.send_json(ws.body(previous_response_id='resp_2'))
+                peer.send_json(ws.body(previous_response_id='resp_2', service_tier='priority'))
                 with self.assertRaises(ws.transport.Closed):
                     next(ws.messages(peer))
                 self.assertFalse(gw.ROUTES.in_flight)

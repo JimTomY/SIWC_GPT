@@ -8,7 +8,7 @@ session affinity + failover + auto token refresh.
 HTTP endpoints (all require "Authorization: Bearer <api_key>" or ?key=<api_key>,
 except /health and the / admin page HTML itself):
   GET  /                      web admin UI (single page, key entered in browser)
-  GET  /admin/status          rich status for admin UI (accounts/quota/models)
+  GET  /admin/status          rich status for admin UI (accounts/quota/token usage/models)
   POST /accounts/toggle       {"id": "acct1", "enabled": true|false}
   POST /admin/quota           {"id": "acct1"} best-effort upstream quota probe
   GET  /v1/models             aggregated per-account model catalog
@@ -54,7 +54,7 @@ import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import Counter, OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from email.utils import parsedate_to_datetime
@@ -65,6 +65,7 @@ from logging.handlers import RotatingFileHandler
 BASE_DIR = os.path.expanduser(os.getenv("SIWC_DATA_DIR") or "~/.siwc-gateway")
 CRED_PATH = os.path.join(BASE_DIR, "credentials.json")
 LOG_PATH = os.path.join(BASE_DIR, "gateway.log")
+USAGE_PATH = os.path.join(BASE_DIR, "token_usage.json")
 BIND_HOST = os.getenv("SIWC_HOST") or "127.0.0.1"
 PORT = int(os.getenv("SIWC_PORT") or "8318")
 MAX_REQUEST_MIB = int(os.getenv("SIWC_MAX_REQUEST_MIB") or 128)  # 0: no local inference cap
@@ -161,13 +162,17 @@ def load_state():
     return st
 
 
-def save_state():
+def write_json(path, data, *, indent=None):
     """Atomic write; caller holds LOCK."""
-    tmp = CRED_PATH + ".tmp"
+    tmp = path + ".tmp"
     with open(tmp, "w") as f:
-        json.dump(STATE, f, indent=1)
+        json.dump(data, f, indent=indent)
     os.chmod(tmp, 0o600)
-    os.replace(tmp, CRED_PATH)
+    os.replace(tmp, path)
+
+
+def save_state():
+    write_json(CRED_PATH, STATE, indent=1)
 
 
 def setup_logging():
@@ -409,6 +414,189 @@ class AccountLoad:
     last_used: float = -1
 
 
+def usage_counts(usage):
+    """Count one terminal response. Missing usage is not evidence of zero tokens."""
+    counts = Counter(responses=1)
+    if not isinstance(usage, dict):
+        return counts
+
+    def valid(n):
+        return type(n) is int and 0 <= n < 2**53
+
+    for field, detail in (("input_tokens", "cached_tokens"), ("output_tokens", "reasoning_tokens")):
+        n = usage.get(field)
+        if not valid(n):
+            continue
+        counts[field] = n
+        details = usage.get(field + "_details")
+        part = details.get(detail) if isinstance(details, dict) else None
+        if valid(part) and part <= n:
+            counts[detail] = part
+            if detail == "cached_tokens":
+                counts["cache_reports"] = 1
+                counts["cache_hits"] = int(part > 0)
+                counts["measured_input_tokens"] = n
+
+    # Cache reads and reasoning are subsets. Prefer a complete breakdown; if a
+    # side is missing, keep a usable reported total or just the known portion.
+    reported = usage.get("total_tokens")
+    known = counts["input_tokens"] + counts["output_tokens"]
+    if "input_tokens" in counts and "output_tokens" in counts:
+        counts["total_tokens"] = known
+    elif valid(reported) or "input_tokens" in counts or "output_tokens" in counts:
+        counts["total_tokens"] = reported if valid(reported) and reported >= known else known
+        counts["partial_reports"] = 1
+    if "total_tokens" in counts:
+        counts["usage_reports"] = 1
+    return counts
+
+
+class UsageWindow:
+    """300 recent minute buckets + durable aggregates, updated under LOCK."""
+
+    GROUPS = ("overall", "accounts", "providers", "models", "cache", "channels", "tiers")
+
+    def __init__(self, capacity):
+        self.capacity = capacity
+        self.previous = OrderedDict()
+        self.minutes = deque()
+        self.totals = defaultdict(Counter)
+        self.since = self.path = None
+        self.storage_error = False
+
+    def load_totals(self, path):
+        """Attach the aggregate store at startup, never during import or CLI commands."""
+        try:
+            with open(path) as f:
+                data = json.load(f)
+            since = data["since"]
+            if type(since) not in (float, int) or not 0 <= since < 10**12:
+                raise ValueError
+            totals = defaultdict(Counter)
+            for kind, key, counts in data["rows"]:
+                if (kind not in self.GROUPS or not isinstance(key, str) or not isinstance(counts, dict)
+                        or not counts.get("responses") or any(type(n) is not int or n < 0 for n in counts.values())):
+                    raise ValueError
+                totals[kind, key] = Counter(counts)
+            if ("overall", "total") not in totals:
+                raise ValueError
+            self.totals, self.since = totals, since
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            # Never replace unreadable history with a fresh set of counters.
+            self.storage_error = True
+            log.warning("cannot read %s; token statistics are in memory only", path)
+            return
+        self.path = path
+
+    def save_totals(self):
+        if self.path is None:
+            return
+        try:
+            # Only bounded group labels and counters, never a session key or response.
+            rows = [(kind, key, counts) for (kind, key), counts in self.totals.items()]
+            write_json(self.path, {"since": self.since, "rows": rows})
+            self.storage_error = False
+        except OSError:
+            if not self.storage_error:
+                log.warning("cannot save %s; will retry on the next response", self.path)
+            self.storage_error = True
+
+    def prune(self):
+        minute = int(time.monotonic() // 60)
+        while self.minutes and self.minutes[0][0] <= minute - 300:
+            self.minutes.popleft()
+        while self.previous and next(iter(self.previous.values()))[0] <= minute - 300:
+            self.previous.popitem(last=False)
+        return minute
+
+    def record(self, account, session, model, path, response, requested_tier=None, *, removed=False):
+        minute = self.prune()
+        if not self.minutes or self.minutes[-1][0] != minute:
+            self.minutes.append((minute, defaultdict(Counter)))
+        bucket = self.minutes[-1][1]
+        # Compare completed turns, not reservations: a 429 may already have re-bound
+        # the route, and a WS connection reuses its reservation for many turns.
+        group = "other"
+        if (not removed and session and session.digest and path != "compact" and isinstance(model, str)
+                and 0 < len(model) <= 256):
+            key = (session.digest, model)
+            previous = self.previous.pop(key, None)
+            if previous:
+                group = "same" if previous[1] == account["id"] else "switched"
+            self.previous[key] = (minute, account["id"])
+            if len(self.previous) > self.capacity:
+                self.previous.popitem(last=False)
+
+        response = response if isinstance(response, dict) else {}
+        counts = usage_counts(response.get("usage"))
+        cache = "unknown"
+        if counts["cache_reports"]:
+            cache = "hit" if counts["cache_hits"] else "miss"
+        # A client can send arbitrary model strings. Bound both the vocabulary and its size.
+        if not isinstance(model, str) or not re.fullmatch(r"(?:gpt-|chatgpt-|codex-|o[1-9])[a-zA-Z0-9._-]{0,64}", model):
+            model = "other"
+        if ("models", model) not in self.totals and sum(k == "models" for k, _ in self.totals) >= 64:
+            model = "other"
+
+        # Both labels are untrusted. Never retain arbitrary strings or infer a
+        # missing reported tier from the requested tier (or vice versa).
+        def tier(value):
+            if value is None:
+                return "none"
+            known = ("default", "priority", "fast", "ultrafast", "standard", "auto", "scale", "flex")
+            return value if value in known else "other"
+
+        if self.since is None:
+            self.since = now()
+        provider = account["type"]
+        attribution = ("overall", "removed") if removed else ("accounts", account["id"])
+        tiers = ":".join((provider, tier(requested_tier), tier(response.get("service_tier"))))
+        for dimension in (("overall", "total"), ("overall", group), ("tiers", tiers),
+                          ("channels", provider + ":" + path), attribution,
+                          ("providers", provider), ("models", model), ("cache", cache)):
+            bucket[dimension].update(counts)
+            self.totals[dimension].update(counts)
+        self.save_totals()
+
+    def forget_account(self, acct_id):
+        # Local IDs can be reused. Preserve the sum without retaining the old ID.
+        def detach(bucket):
+            counts = bucket.pop(("accounts", acct_id), None)
+            if counts:
+                bucket["overall", "removed"].update(counts)
+            return counts
+
+        for _, bucket in self.minutes:
+            detach(bucket)
+        if detach(self.totals):
+            self.save_totals()
+        for key in [k for k, (_, account) in self.previous.items() if account == acct_id]:
+            del self.previous[key]
+
+    def snapshot(self, *, cumulative=False):
+        self.prune()
+        out = {k: defaultdict(Counter) for k in self.GROUPS}
+        buckets = (self.totals,) if cumulative else (bucket for _, bucket in self.minutes)
+        for bucket in buckets:
+            for (kind, key), counts in bucket.items():
+                out[kind][key].update(counts)
+        # Derive rates after aggregation. Unknown cache detail must not count as a miss.
+        for rows in out.values():
+            for counts in rows.values():
+                measured = counts["measured_input_tokens"]
+                if "input_tokens" in counts:
+                    counts["unreported_input_tokens"] = counts["input_tokens"] - measured
+                if counts["cache_reports"]:
+                    counts["uncached_tokens"] = measured - counts["cached_tokens"]
+                if measured:
+                    counts["cache_hit_percent"] = round(100 * counts["cached_tokens"] / measured, 2)
+        if cumulative:
+            out.update(since=self.since, storage_error=self.storage_error)
+        return out
+
+
 class SessionRoutes:
     """Process-local, bounded affinity. Call under LOCK; never keep account objects or prompts."""
 
@@ -418,11 +606,13 @@ class SessionRoutes:
         self.active_window = active_window
         self.bindings = OrderedDict()
         self.in_flight = Counter()
+        self.usage = UsageWindow(capacity)
 
     def owns(self, route):
         return self.bindings.get(route.key) is route
 
     def forget_account(self, acct_id):
+        self.usage.forget_account(acct_id)
         for key in [k for k, r in self.bindings.items() if r.account_id == acct_id]:
             del self.bindings[key]
 
@@ -501,10 +691,8 @@ def upstream_headers(a):
         if a["type"] == "codex":
             headers.update({"chatgpt-account-id": a["account_id"], "originator": "codex_cli_rs",
                             "User-Agent": "codex_cli_rs/" + CODEX_VERSION,
-                            # Codex backend keys prompt cache by this header, not by the
-                            # body prompt_cache_key; a stable per-account session lets
-                            # repeated prefixes hit cache across requests (measured:
-                            # cached_tokens 0 without it, 4096 with it on a 4k prefix).
+                            # Keep this stable independently of the caller's cache key.
+                            # In a 4k-prefix trial, cached_tokens rose from 0 to 4096.
                             "session_id": str(uuid.uuid5(uuid.NAMESPACE_URL,
                                                          "siwc-gateway:" + a["id"]))})
         return headers
@@ -596,8 +784,11 @@ def enqueue_relogin(a, reason, force=False):
         RELOGIN_QUEUE.put(a["id"])
 
 
-def note_success(a):
+def note_success(a, session, model, path, response, requested_tier=None):
     with LOCK:
+        # An in-flight result still counts for the gateway, never for a replacement account.
+        removed = not any(current is a for current in STATE["accounts"])
+        ROUTES.usage.record(a, session, model, path, response, requested_tier, removed=removed)
         a["successes"] = a.get("successes", 0) + 1
         save_state()
 
@@ -611,7 +802,9 @@ def note_failure(a, cooldown_secs=0, err="", session=None):
             a["last_error"] = err[:500]
         accts = STATE["accounts"]
         if session is not None:
-            if ROUTES.owns(session) and session.account_id == a["id"]:
+            # A malformed request, context limit or interrupted stream doesn't
+            # implicate the account. Keep its warm prefix for the next turn.
+            if cooldown_secs and ROUTES.owns(session) and session.account_id == a["id"]:
                 ROUTES.order(session, [x for x in accts if x is not a])
         elif accts:
             i = STATE.get("rr_index", 0) % len(accts)
@@ -654,6 +847,21 @@ def limit_delay(retry_after=None, error=None):
         return delay
     kind = f"{error.get('type', '')} {error.get('code', '')}"
     return quota_cooldown(kind) or (600 if error.get("type") == "usage_limit" else 60)
+
+
+def note_stream_failure(a, session, event):
+    """A terminal SSE error can carry a rate-limit code but an unrelated human message."""
+    msg = extract_err(event) if event else "upstream ended without response.completed"
+    event = event or {}
+    error = event.get("error") or (event.get("response") or {}).get("error") or event
+    error = error if isinstance(error, dict) else {}
+    limits = ("rate_limit_exceeded", "rate_limit_error", "usage_limit_reached", "usage_limit_exceeded", "usage_limit")
+    if event.get("status_code") == 429 or error.get("code") in limits or error.get("type") in limits:
+        cooldown = limit_delay(error=error)
+    else:
+        cooldown = quota_cooldown(str(error.get("code") or "")) or quota_cooldown(msg)
+    note_failure(a, cooldown, msg, session)
+    return msg
 
 
 LIMIT_PREFIXES = ("x-ratelimit", "x-quota", "x-credits", "x-usage", "x-oai-quota")
@@ -892,6 +1100,8 @@ def probe_quota(a):
             out["sources"][u] = {"status": st, "error": err_message(text) or text[:150]}
     if codex:
         out["summary"] = codex_quota_summary(out["sources"])
+        # A successful /me alone is profile data, not quota evidence.
+        out["available"] = out["summary"] is not None
     with LOCK:
         a["quota"] = out
         save_state()
@@ -1279,26 +1489,25 @@ def open_upstream(payload, session=None, *, compact=False):
                     set_cooldown(a, 120, f"403: {msg}")
                 elif code == 400 and (secs := quota_cooldown(body)):
                     set_cooldown(a, secs, f"400 quota: {msg}")
-                elif code == 400:
+                elif code == 401:
+                    set_cooldown(a, 60, f"401: {msg}")
+                else:
+                    # Other 4xx are not evidence that switching identities helps.
+                    # A 5xx may arrive after the provider started an expensive POST.
                     with LOCK:
-                        a["last_error"] = f"400: {msg}"[:500]
+                        a["last_error"] = f"{code}: {msg}"[:500]
                         a["failures"] = a.get("failures", 0) + 1
                         save_state()
-                    raise ApiError(code, msg, "upstream_error")
-                elif code >= 500:
-                    set_cooldown(a, 30, f"{code}: {msg}")
-                else:
-                    set_cooldown(a, 60, f"{code}: {msg}")
+                    if code >= 500:
+                        msg = f"upstream HTTP {code}; not replayed"
+                    raise ApiError(code if 400 <= code <= 599 else 502, msg, "upstream_error")
                 last_err = f"{a['id']}: {code} {msg}"
                 break
             except (urllib.error.URLError, OSError, TimeoutError) as e:
-                if single or compact:
-                    if not single:
-                        note_failure(a, session=session)
-                    raise ApiError(502, "upstream connection failed", "upstream_error") from e
-                set_cooldown(a, 15, f"network: {e}")
-                last_err = f"{a['id']}: network {e}"
-                break
+                # urllib cannot prove whether the upstream already accepted this POST.
+                if not single:
+                    note_failure(a, session=session)
+                raise ApiError(502, "upstream connection failed; not replayed", "upstream_error") from e
             finally:
                 if resp is None:
                     with LOCK:
@@ -1327,17 +1536,16 @@ def open_upstream(payload, session=None, *, compact=False):
 
 
 def map_usage(u):
-    if not u:
+    counts = usage_counts(u)
+    if not counts["usage_reports"]:
         return None
-    out = {"prompt_tokens": u.get("input_tokens", 0),
-           "completion_tokens": u.get("output_tokens", 0),
-           "total_tokens": u.get("total_tokens", 0)}
-    od = u.get("output_tokens_details") or {}
-    if od.get("reasoning_tokens") is not None:
-        out["completion_tokens_details"] = {"reasoning_tokens": od["reasoning_tokens"]}
-    idd = u.get("input_tokens_details") or {}
-    if idd.get("cached_tokens") is not None:
-        out["prompt_tokens_details"] = {"cached_tokens": idd["cached_tokens"]}
+    out = {"prompt_tokens": counts["input_tokens"],
+           "completion_tokens": counts["output_tokens"],
+           "total_tokens": counts["total_tokens"]}
+    if "reasoning_tokens" in counts:
+        out["completion_tokens_details"] = {"reasoning_tokens": counts["reasoning_tokens"]}
+    if "cached_tokens" in counts:
+        out["prompt_tokens_details"] = {"cached_tokens": counts["cached_tokens"]}
     return out
 
 
@@ -1488,7 +1696,7 @@ def finalize_from_response(model, ro):
     return out
 
 
-def aggregate_chat(model, resp, *, require_terminal=False):
+def aggregate_chat(model, resp, *, require_terminal=False, acct=None, session=None, tier=None):
     """Non-stream client: consume upstream SSE, build one OpenAI chat.completion."""
     text, reasoning, fc = [], [], {}
     completed = failed = None
@@ -1513,9 +1721,13 @@ def aggregate_chat(model, resp, *, require_terminal=False):
         except Exception:
             pass
     if completed is not None:
-        return finalize_from_response(model, completed)
+        result = finalize_from_response(model, completed)
+        if acct is not None:
+            note_success(acct, session, model, "chat", completed, tier)
+        return result
     if failed is not None:
-        raise ApiError(502, extract_err(failed), "upstream_error")
+        msg = note_stream_failure(acct, session, failed) if acct is not None else extract_err(failed)
+        raise ApiError(502, msg, "upstream_error")
     if (text or fc) and not require_terminal:
         msg = {"role": "assistant", "content": "".join(text) or None}
         if fc:
@@ -1525,14 +1737,18 @@ def aggregate_chat(model, resp, *, require_terminal=False):
                                  for i, it in fc.items()]
         if reasoning:
             msg["reasoning_content"] = "".join(reasoning)
+        if acct is not None:
+            note_success(acct, session, model, "chat", None, tier)
         return {"id": "chatcmpl-" + uuid.uuid4().hex, "object": "chat.completion",
                 "created": int(now()), "model": model,
                 "choices": [{"index": 0, "message": msg,
                              "finish_reason": "tool_calls" if fc else "stop"}]}
+    if acct is not None:
+        note_failure(acct, session=session)
     raise ApiError(502, "upstream stream ended without response.completed", "upstream_error")
 
 
-def stream_chat(handler, model, resp, include_usage, acct=None, session=None):
+def stream_chat(handler, model, resp, include_usage, acct=None, session=None, tier=None):
     """Stream client: translate upstream SSE into OpenAI chat.completion.chunk SSE."""
     cid = "chatcmpl-" + uuid.uuid4().hex
     created = int(now())
@@ -1609,9 +1825,9 @@ def stream_chat(handler, model, resp, include_usage, acct=None, session=None):
         else:
             log.error("upstream stream ended without response.completed")
         if acct is not None:
-            note_failure(acct, quota_cooldown(err_msg), err_msg, session)
+            note_stream_failure(acct, session, failed)
     elif acct is not None:
-        note_success(acct)
+        note_success(acct, session, model, "chat", completed, tier)
     usage = map_usage((completed or {}).get("usage"))
     # Mirror finalize_from_response: truncation is "length"; a failed or cut-off
     # stream must not look like a normal completion (Pi maps unknown reasons to error).
@@ -1670,14 +1886,26 @@ textarea{display:block;width:100%;resize:vertical}#key{flex:1;min-width:min(100%
 .kv{color:var(--muted);font-size:12px}.err{color:var(--red);font-size:12px;overflow-wrap:anywhere}
 .msg{font-size:13px;overflow-wrap:anywhere}.msg.good{color:var(--green)}.msg.bad{color:var(--red)}#msg:not(:empty){margin:8px 0}
 .quota{border-top:1px solid var(--line);padding-top:8px}.quota summary{cursor:pointer}
-.quota-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px;margin:8px 0}
-.win{background:#0b1424;border:1px solid var(--line);border-radius:10px;padding:10px 12px}
-.win h4{margin:0 0 8px;font-size:13px;font-weight:600;color:var(--ink);display:flex;justify-content:space-between;gap:8px}
-.win h4 b{color:var(--blue)}
+.pool{max-height:clamp(340px,54vh,610px)}
+#usage-summary{grid-template-columns:repeat(4,minmax(0,1fr));font-variant-numeric:tabular-nums}
+#usage-summary b{overflow-wrap:anywhere}#usage-summary .tile:first-child b{color:var(--blue)}
+#usage-summary .tile:last-child b{color:var(--green)}.usage-tools{margin:12px 0 8px}
+.usage{max-height:clamp(280px,45vh,480px)}.usage .bar{height:4px;margin-top:4px}
+.usage td:first-child{max-width:225px;overflow:hidden;text-overflow:ellipsis}
+@media(max-width:800px){#usage-summary{grid-template-columns:1fr 1fr}#usage-summary b{font-size:17px}.usage td:first-child{max-width:125px}}
+.pool table,.usage table{font-variant-numeric:tabular-nums;white-space:nowrap}
+:is(.pool,.usage) th{position:sticky;top:0;z-index:2}:is(.pool,.usage) :is(td,th):first-child{position:sticky;left:0;background:var(--surface);z-index:1}
+:is(.pool,.usage) th:first-child{z-index:3;background:#17253b}:is(.pool,.usage) a{display:block;max-width:clamp(110px,18vw,225px);color:var(--blue);text-decoration:none;overflow:hidden;text-overflow:ellipsis}
+:is(.pool,.usage) a:hover{text-decoration:underline}.pool button{font-size:12px;padding:3px 8px}
+.pool .bar{height:5px;width:100%}.meter{display:grid;gap:3px;max-width:135px}.meter .kv{font-weight:400}
+.pool td,.usage td{padding:7px 10px}.pool th,.usage th{padding:9px 10px}
+.usage td:not(:first-child),.usage th:not(:first-child){text-align:right}.usage tbody tr:first-child{font-weight:600;color:var(--blue)}
+.note{margin-top:7px}.account:target{outline:2px solid var(--blue);scroll-margin-top:10px}
+@media(max-width:640px){#quota-summary{grid-template-columns:1fr 1fr}#quota-summary>:last-child{grid-column:1/-1}.section-head{flex-wrap:wrap}.pool td,.pool th{padding:6px}.pool th{white-space:normal}.meter{max-width:98px}#quota-summary b{font-size:17px}
+.pool td:first-child .kv{display:block;max-width:110px;overflow:hidden;text-overflow:ellipsis}}
 .bar{height:8px;border-radius:999px;background:#22334c;overflow:hidden}
 .bar i{display:block;height:100%;background:var(--green);border-radius:999px;transition:width .4s}
 .bar i.warn{background:#ffda8f}.bar i.hot{background:var(--red)}
-.win p{margin:8px 0 0}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
 .chip{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;background:#22334c;color:var(--muted);border:1px solid var(--line)}
 .chip.ok{background:#193c31;color:var(--green);border-color:transparent}
@@ -1705,7 +1933,49 @@ code{background:#0b1424;padding:2px 5px;border-radius:4px;font-size:12px}
   <span id="keystat" class="kv" role="status"></span>
 </div>
 <div id="msg" class="msg" role="status"></div>
-<div class="section-head"><h2>账号池</h2><span class="kv">轮换 · 自动续期</span></div>
+<section id="dashboard" hidden>
+  <div class="section-head"><h2>Token 用量与提示缓存</h2>
+    <div class="row"><span class="kv" id="usage-since"></span>
+      <label class="kv">统计范围 <select id="usage-window">
+        <option value="usage_total">累计</option><option value="usage_5h">近 5 小时</option>
+      </select></label>
+    </div>
+  </div>
+  <div id="usage-summary" class="overview"></div>
+  <div class="row usage-tools">
+    <label class="kv">分组 <select id="usage-group">
+      <option value="accounts">账号</option><option value="providers">账号类型</option>
+      <option value="models">请求模型</option><option value="cache">缓存命中情况</option>
+      <option value="channels">传输通道</option><option value="tiers">服务档位</option><option value="overall">会话续轮</option>
+    </select></label>
+    <label class="kv">按 <select id="usage-sort">
+      <option value="total_tokens">总 Token</option><option value="input_tokens">输入</option><option value="output_tokens">输出</option>
+      <option value="cached_tokens">缓存命中</option><option value="uncached_tokens">未缓存输入</option>
+      <option value="cache_hit_percent">缓存命中率</option><option value="responses">响应次数</option>
+    </select> 降序</label>
+    <span class="kv" id="usage-hint"></span>
+  </div>
+  <div class="card table-card usage"><table aria-label="网关与分类 Token 用量">
+    <thead><tr><th id="usage-label">账号</th><th>总 Token</th><th>输入</th><th>输出</th><th>其中推理</th>
+      <th>缓存命中率</th><th>命中输入</th><th>未缓存输入</th><th>无明细输入</th><th>命中 / 有明细<br>有用量 / 响应</th></tr></thead>
+    <tbody id="usage-rows"></tbody>
+  </table></div>
+  <p class="kv note">命中率 = 命中输入 ÷ 有缓存明细的输入。一次响应读取至少 1 个缓存 token 即算命中。未报告缓存明细的输入单列，不算未命中。缓存已计入输入，推理已计入输出。用量不能直接折算为订阅剩余额度。</p>
+  <div class="section-head"><h2>额度使用情况</h2>
+    <label class="kv">排序 <select id="pool-sort">
+      <option value="short">5 小时已用最少</option><option value="week">7 天已用最少</option>
+      <option value="reset">最早重置</option><option value="uncached">近 5 小时未缓存输入最多</option>
+    </select></label>
+  </div>
+  <div id="quota-summary" class="overview"></div>
+  <div class="card table-card pool"><table aria-label="所有账号已用额度">
+    <thead><tr><th>账号 · 点击管理</th><th>5 小时已用 / 额度</th><th>7 天已用 / 额度</th><th>状态</th><th>Credits</th>
+      <th>近 5h 缓存率<br>未缓存输入</th><th>额度快照</th></tr></thead>
+    <tbody id="pool-rows"></tbody>
+  </table></div>
+  <p class="kv note" id="quota-note"></p>
+</section>
+<div class="section-head"><h2>账号管理</h2><span class="kv">轮换 · 自动续期</span></div>
 <div id="overview" class="overview"></div>
 <div id="accounts" class="grid"><p class="card kv">鉴权后查看账号。</p></div>
 <div class="section-head"><h2>事件</h2><span class="kv">自动重登 / 审计留存 · 最近 20 条</span></div>
@@ -1763,10 +2033,17 @@ function fmtDur(s){
   s=Math.max(0,Math.ceil(s));const d=Math.floor(s/86400),h=Math.floor(s/3600)%24,m=Math.floor(s/60)%60;
   return d?`${d} 天 ${h} 小时 ${m} 分`:(h?`${h} 小时 `:"")+(m||h?`${m} 分 `:"")+`${s%60} 秒`;
 }
+function fmtReset(seconds){
+  const s=Math.max(0,Math.ceil(seconds)),days=Math.floor(s/86400);
+  const clock=[Math.floor(s/3600)%24,Math.floor(s/60)%60,s%60].map(n=>String(n).padStart(2,"0"));
+  return (days?days+"天 "+clock.slice(0,2).join(":"):clock.join(":"))+" 后重置";
+}
 function fmtTime(t){return t?new Date(t*1000).toLocaleString():"—";}
 function fmtNum(n){return Number.isFinite(n)?n.toLocaleString():"—";}
 function clearData(){
   DATA=null;$("meta").textContent="SIWC / Codex OAuth · OpenAI 兼容 API";$("overview").innerHTML="";
+  $("dashboard").hidden=true;
+  for(const id of ["quota-summary","pool-rows","usage-rows","usage-summary","usage-since","usage-hint"])$(id).innerHTML="";
   $("accounts").innerHTML='<p class="card kv">鉴权后查看账号。</p>';
   $("modelrows").innerHTML='<tr><td colspan="6" class="kv">鉴权后查看模型。</td></tr>';
   $("proxyinfo").textContent="可选服务，默认仅本机可用。";
@@ -1780,31 +2057,137 @@ async function load(){
     OFF=d.time-Date.now()/1000;$("keystat").textContent="✓ 已鉴权";render(d);
   }catch(e){if(rev!==REV)return;if(e.status===401)clearData();$("keystat").textContent="连接失败："+e.message;}
 }
-function winCard(label,w){
-  if(!w||!Number.isFinite(w.used_percent))return "";
-  const pct=Math.max(0,Math.min(100,w.used_percent));
-  const cls=pct>=90?"hot":pct>=60?"warn":"";
-  return `<div class="win"><h4><span>${label}</span><b>${pct}%</b></h4>
-    <div class="bar"><i class="${cls}" style="width:${pct}%"></i></div>
-    <p class="kv">窗口 ${w.window_seconds?fmtDur(w.window_seconds):"—"} · <span data-reset="${w.reset_at||0}"></span></p></div>`;
+function pct(n){return Number.isFinite(n)?Number(n.toFixed(2))+"%":"—";}
+function cachePct(u){return pct(u?.cache_hit_percent);}
+function renderUsage(){
+  if(!DATA)return;
+  const windowKey=$("usage-window").value,usage=DATA[windowKey],all=usage.overall.total||{};
+  const group=$("usage-group").value,sort=$("usage-sort").value;
+  const since=$("usage-since");
+  since.className=usage.storage_error?"err":"kv";
+  since.textContent=windowKey==="usage_5h"?"仅当前进程":usage.storage_error?"统计文件读写失败，累计可能不完整":
+    usage.since?"自 "+fmtTime(usage.since)+" 起":"等待首个响应";
+  function tile(label,value,detail){
+    return `<div class="card tile"><span class="kv">${label}</span><b>${value}</b><span class="kv">${detail}</span></div>`;
+  }
+  const reports=`${fmtNum(all.usage_reports||0)} / ${fmtNum(all.responses||0)} 次响应有用量`+
+    (all.partial_reports?`（${fmtNum(all.partial_reports)} 次明细不全）`:"");
+  $("usage-summary").innerHTML=tile("网关总 Token",fmtNum(all.total_tokens),reports)+
+    tile("输入 Token",fmtNum(all.input_tokens),"未缓存 "+fmtNum(all.uncached_tokens))+
+    tile("输出 Token",fmtNum(all.output_tokens),"其中推理 "+fmtNum(all.reasoning_tokens))+
+    tile("缓存命中率",cachePct(all),"命中输入 "+fmtNum(all.cached_tokens));
+
+  const names={same:"同号续轮",switched:"换号后首轮",other:"无对照",hit:"有命中",miss:"零命中",unknown:"无有效缓存明细",
+    responses:"Responses HTTP",chat:"Chat HTTP",compact:"压缩",ws_full:"WS 全量",ws_delta:"WS 增量",codex:"Codex",siwc:"SIWC"};
+  const hints={accounts:"点击账号跳转到管理卡片",overall:"同一会话、同一模型的相邻完成响应。首次、无会话及独立压缩归入无对照。",
+    tiers:"请求 → 上游回报 · priority 为 Fast，default 为标准档",cache:"按每次响应是否读取缓存分组，缺报不算零命中。"};
+  $("usage-hint").textContent=hints[group]||"";
+  $("usage-label").textContent=$("usage-group").selectedOptions[0].text;
+  const rows=[];
+  if(group==="accounts"){
+    DATA.accounts.forEach((a,i)=>{
+      const name=esc(a.email||a.id),id=esc(a.id);
+      rows.push([`<a href="#account-${i}" title="${name} · ${id}">${name}</a><span class="kv">${id} · ${names[a.type]}</span>`,
+        usage.accounts[a.id]||{responses:0}]);
+    });
+    if(usage.overall.removed)rows.push(["已删除账号合计",usage.overall.removed]);
+  }else{
+    for(const [key,u] of Object.entries(usage[group])){
+      if(group==="overall"&&["total","removed"].includes(key))continue;
+      const [provider,req,actual]=key.split(":");
+      let label=names[key]||key;
+      if(group==="models")label=key==="other"?"其他模型":key;
+      if(group==="channels")label=names[provider]+" · "+names[req];
+      if(group==="tiers")label=names[provider]+" · "+(req==="none"?"未指定":req)+" → "+(actual==="none"?"未回报":actual);
+      rows.push([esc(label),u]);
+    }
+  }
+  rows.sort((a,b)=>(b[1][sort]??-1)-(a[1][sort]??-1));
+  function row(label,u){
+    const bar=Number.isFinite(u.cache_hit_percent)?`<div class="bar"><i style="width:${u.cache_hit_percent}%"></i></div>`:"";
+    return `<tr><td>${label}</td><td><b>${fmtNum(u.total_tokens)}</b></td><td>${fmtNum(u.input_tokens)}</td>
+      <td>${fmtNum(u.output_tokens)}</td><td>${fmtNum(u.reasoning_tokens)}</td><td>${cachePct(u)}${bar}</td>
+      <td>${fmtNum(u.cached_tokens)}</td><td>${fmtNum(u.uncached_tokens)}</td><td>${fmtNum(u.unreported_input_tokens)}</td>
+      <td>${fmtNum(u.cache_hits||0)} / ${fmtNum(u.cache_reports||0)}<div class="kv">${fmtNum(u.usage_reports||0)} / ${fmtNum(u.responses||0)}</div></td></tr>`;
+  }
+  $("usage-rows").innerHTML=row("网关合计",all)+rows.map(([label,u])=>row(label,u)).join("");
 }
+for(const id of ["usage-window","usage-group","usage-sort"])$(id).addEventListener("change",renderUsage);
+let nextPoolUpdate=Infinity;
+function renderPool(){
+  if(!DATA)return;
+  const t=Date.now()/1000+OFF,interval=DATA.quota_interval;
+  nextPoolUpdate=Infinity;
+  const rows=DATA.accounts.map((a,i)=>{
+    const q=a.quota,s=q?.summary,checked=q?.checked_at,expires=checked+2*interval;
+    const source=Object.entries(q?.sources||{}).find(([url])=>url.endsWith("/wham/usage"))?.[1];
+    const failed=source&&source.status!==200;
+    const stale=!(Number.isFinite(checked)&&checked>0&&expires>t);
+    const row={a,i,usage:DATA.usage_5h.accounts[a.id],checked,failed,
+      note:failed?"探测失败"+(source.status?" "+source.status:""):!s?(a.type==="codex"&&!checked?"未探测":"未提供"):stale?"快照过期":""};
+    if(row.note)return row;
+    nextPoolUpdate=Math.min(nextPoolUpdate,expires);
+    // Some plans supply a weekly primary window and no secondary window.
+    for(const [w,seconds] of [[s.primary,18000],[s.secondary,604800]]){
+      if(!w)continue;
+      const duration=w.window_seconds??seconds,key=duration===18000?"short":duration===604800?"week":null;
+      if(!key||!Number.isFinite(w.used_percent)||w.used_percent<0||w.used_percent>100)continue;
+      const reset=Number.isFinite(w.reset_at)&&w.reset_at>0?w.reset_at:0;
+      if(reset&&reset<=t){row[key]={expired:true};continue;}
+      if(reset){nextPoolUpdate=Math.min(nextPoolUpdate,reset);row.reset=Math.min(row.reset??Infinity,reset);}
+      row[key]={used:w.used_percent,reset};
+    }
+    return row;
+  });
+  function tile(label,key){
+    const values=rows.map(r=>r[key]?.used).filter(Number.isFinite),n=values.length;
+    const avg=n?values.reduce((s,v)=>s+v,0)/n:null;
+    return `<div class="card tile"><span class="kv">${label} · 平均已用 / 额度</span><b>${n?pct(avg)+" / 100%":"—"}</b>
+      <span class="kv">${n} 个有数据 · ${values.filter(v=>v===100).length} 个已用 100%</span></div>`;
+  }
+  const known=rows.filter(r=>Number.isFinite(r.short?.used)||Number.isFinite(r.week?.used)).length;
+  $("quota-summary").innerHTML=tile("5 小时","short")+tile("7 天","week")+
+    `<div class="card tile"><span class="kv">有效额度快照 / 全部账号</span><b>${known} / ${rows.length}</b>
+    <span class="kv">${rows.filter(r=>r.failed).length} 个探测失败 · ${rows.length-known} 个无有效快照（含失败）</span></div>`;
+  $("quota-note").textContent=`上游只报告百分比，每个窗口按 100% 展示。均值按有数据的账号等权计算（含冷却和停用），不是共享额度。Codex 每 ${fmtDur(interval)} 探测；已重置或超过两次探测间隔的快照不计入。SIWC 未提供时显示 —。`;
+  const sort=$("pool-sort").value;
+  const score=r=>sort==="reset"?(r.reset??Infinity):sort==="uncached"?-(r.usage?.uncached_tokens??-1):(r[sort]?.used??Infinity);
+  rows.sort((x,y)=>score(x)-score(y)||Number(!!y.failed)-Number(!!x.failed)||x.i-y.i);
+  function cell(w){
+    if(!w)return '<span class="kv">—</span>';
+    if(w.expired)return '<span class="kv">已重置 · 待更新</span>';
+    const cls=w.used>=90?"hot":w.used>=60?"warn":"";
+    return `<div class="meter"><b>${pct(w.used)} <span class="kv">/ 100%</span></b><div class="bar"><i class="${cls}" style="width:${w.used}%"></i></div></div>
+      <div class="kv" title="${fmtTime(w.reset)}" data-reset="${w.reset}"></div>`;
+  }
+  $("pool-rows").innerHTML=rows.map(({a,i,usage,short,week,checked,failed,note})=>{
+    const s=a.quota?.summary;
+    const allowed=s?.allowed===true&&!s.limit_reached&&(short?.used===100||week?.used===100);
+    return `<tr data-account="${esc(a.id)}"><td><a href="#account-${i}" title="${esc(a.email||a.id)}">${esc(a.email||a.id)}</a>
+      <span class="kv">${esc(a.id)} · ${a.type==="codex"?"Codex":"SIWC"} ${esc(s?.plan||a.plan)}</span></td>
+      <td>${cell(short)}</td><td>${cell(week)}</td><td><span class="badge" data-status="${i}" data-failed="${!!failed}" data-allowed="${allowed}"></span></td>
+      <td>${esc(note?"—":s?.credits_balance??"—")}</td><td>${cachePct(usage)}<div class="kv">${fmtNum(usage?.uncached_tokens)}</div></td>
+      <td><span class="${failed?"err":"kv"}" title="${fmtTime(checked)}">${esc(note||fmtTime(checked))}</span>
+      <button class="ghost" data-act="quota"${BUSY.has(a.id)?" disabled":""}>刷新</button></td></tr>`;
+  }).join("")||'<tr><td colspan="7" class="kv">暂无账号</td></tr>';
+}
+$("pool-sort").addEventListener("change",()=>{renderPool();tick();});
 function renderQuota(a,open){
   const q=a.quota,s=q?.summary,headers=a.rate_limits?.headers;
-  const viaProbe=q?.available,viaHeaders=headers&&Object.keys(headers).length;
+  const viaProbe=q?.available||s||(a.type==="codex"&&q?.sources),viaHeaders=headers&&Object.keys(headers).length;
   if(!viaProbe&&!viaHeaders)return `<p class="quota kv">上游未提供额度${q?.checked_at?" · 已探测 "+fmtTime(q.checked_at):""}</p>`;
   const data=viaProbe?q.sources:headers;
-  if(!s)return `<details class="quota kv"${open?" open":""}><summary>查看上游额度数据</summary><pre>${esc(JSON.stringify(data,null,2))}</pre>${viaProbe?"探测于 "+fmtTime(q.checked_at):"上游响应头 · "+fmtTime(a.rate_limits.at)}</details>`;
+  if(!s)return `<details class="quota kv"${open?" open":""}><summary>查看上游探测数据</summary><pre>${esc(JSON.stringify(data,null,2))}</pre>${viaProbe?"探测于 "+fmtTime(q.checked_at):"上游响应头 · "+fmtTime(a.rate_limits.at)}</details>`;
   const chips=[`<span class="chip">${esc(s.plan||a.plan||"套餐未知")}</span>`,
-    s.limit_reached?`<span class="chip hot">已达上限</span>`:`<span class="chip ok">额度可用</span>`,
-    `<span class="chip">credits ${esc(s.credits_balance??"0")}</span>`];
+    s.limit_reached?`<span class="chip hot">已达上限</span>`:"",
+    `<span class="chip">credits ${esc(s.credits_balance??"—")}</span>`];
   if(s.allowed===false)chips.push(`<span class="chip hot">上游禁用</span>`);
   if(s.spend_reached)chips.push(`<span class="chip hot">消费上限</span>`);
-  if(s.reset_credits)chips.push(`<span class="chip">重置卡 ${s.reset_credits}</span>`);
+  if(s.reset_credits)chips.push(`<span class="chip">重置卡 ${esc(s.reset_credits)}</span>`);
   const models=(s.models||[]).map(m=>`<span class="chip ${m.available?"ok":"hot"}"${m.available_at?` title="可用起 ${fmtTime(m.available_at)}"`:""}>${esc(m.id)}${m.available?"":" · 不可用"}</span>`).join("");
   const p=s.profile;
   const prof=p?`<p class="kv profline">${esc(p.name||"—")} · ${esc(p.country||"")}${p.region?" / "+esc(p.region):""} · 注册 ${fmtTime(p.created)}${p.phone?" · "+esc(p.phone):""}${p.email_domain_type?" · 邮箱 "+esc(p.email_domain_type):""}</p>`:"";
   return `<div class="quota">
-    <div class="quota-grid">${winCard("5 小时窗口",s.primary)}${winCard("7 天窗口",s.secondary)}</div>
     <div class="chips">${chips.join("")}</div>
     ${models?`<div class="chips">${models}</div>`:""}
     ${prof}
@@ -1818,10 +2201,11 @@ function render(d){
   $("overview").innerHTML=`<div class="card tile"><b id="ready-count"></b><span class="kv">可用账号 / 总数</span></div>
     <div class="card tile"><b>${codex}</b><span class="kv">Codex OAuth · SIWC ${d.accounts.length-codex}</span></div>
     <div class="card tile"><b>${d.models.length}</b><span class="kv">模型目录</span></div>`;
-  $("accounts").innerHTML=d.accounts.map(a=>{
+  $("dashboard").hidden=false;renderPool();renderUsage();
+  $("accounts").innerHTML=d.accounts.map((a,i)=>{
     const type=a.type==="codex"?"codex":"siwc", disabled=a.status==="disabled", busy=BUSY.has(a.id)?" disabled":"";
     const source={upstream:"上游缓存",siwc:"复用 SIWC",fallback:"内置保底"}[a.models_source];
-    return `<article class="card account stack" data-account="${esc(a.id)}" data-type="${type}">
+    return `<article id="account-${i}" class="card account stack" data-account="${esc(a.id)}" data-type="${type}">
       <div class="row"><div class="identity grow"><h3>${esc(a.email||"邮箱未提供")}</h3><p class="kv mono">${esc(a.id)}</p></div>
         <span class="badge ${type}">${type==="codex"?"Codex":"SIWC"}</span>
         <span class="badge ${a.plan?"plan":""}" title="套餐">${esc(a.plan||"套餐未提供")}</span>
@@ -1851,20 +2235,30 @@ function render(d){
 function tick(){
   if(!DATA)return;
   const t=Date.now()/1000+OFF;let ready=0;
+  if(t>=nextPoolUpdate)renderPool();
+  const statuses=[];
   $("accounts").querySelectorAll(".account").forEach((card,i)=>{
     const a=DATA.accounts[i],ttl=a.expires_at-t,cool=a.cooldown_until-t;
     const [cls,label]=a.status==="disabled"?["","已停用"]:a.status==="relogin"?["relogin","待重登"]:cool>0?["cool","冷却 "+fmtDur(cool)]:ttl<=0?["expired","Token 已过期"]:["ok","健康"];
     if(cls==="ok")ready++;
     const status=card.querySelector("[data-health]");status.className="badge "+cls;status.textContent=label;
+    statuses.push([cls,cls==="cool"?"冷却中":label]);
     card.querySelector("[data-exp]").textContent=ttl>0?fmtDur(ttl):"已过期";
-    card.querySelectorAll("[data-reset]").forEach(el=>{const r=+el.dataset.reset;
-      el.textContent=r?(r>t?"重置倒计时 "+fmtDur(r-t):"窗口已滚动"):"";});
+  });
+  $("pool-rows").querySelectorAll("[data-status]").forEach(el=>{
+    const [cls,label]=statuses[+el.dataset.status];
+    const unknown=cls==="ok"&&el.dataset.failed==="true";
+    el.className="badge "+(unknown?"cool":cls);
+    el.textContent=unknown?"探测异常":cls==="ok"&&el.dataset.allowed==="true"?"仍允许使用":label;
+  });
+  $("pool-rows").querySelectorAll("[data-reset]").forEach(el=>{
+    const r=+el.dataset.reset;el.textContent=r?fmtReset(r-t):"重置时间未知";
   });
   $("ready-count").textContent=`${ready} / ${DATA.accounts.length}`;
 }
-$("accounts").addEventListener("click",async e=>{
+async function accountAction(e){
   const btn=e.target.closest("button[data-act]");if(!btn)return;
-  const card=btn.closest(".account"),id=card.dataset.account,kind=btn.dataset.act;
+  const card=btn.closest("[data-account]"),id=card.dataset.account,kind=btn.dataset.act;
   const a=DATA?.accounts.find(x=>x.id===id);if(!a||BUSY.has(id))return;
   if(kind==="remove"&&!confirm("确认删除账号 "+id+"？凭证将从网关删除。"))return;
   if(kind==="relogin"&&!confirm("确认重新登录 "+id+"？将自动跑浏览器授权并原地替换 token。"))return;
@@ -1874,11 +2268,13 @@ $("accounts").addEventListener("click",async e=>{
     const r=await api(path,"POST",kind==="toggle"?{id,enabled}:{id});
     if(kind==="refresh")msg(id+(r.ok?" 续期成功":" 续期失败："+(r.account?.last_error||"请查看状态")),r.ok);
     if(kind==="toggle")msg(id+(enabled?" 已启用":" 已禁用"),true);
-    if(kind==="quota")msg(id+" · "+(r.quota?.available?"已获取额度数据":"上游未提供额度"),true);
+    if(kind==="quota")msg(id+" · "+(r.quota?.available?"已获取上游数据":"未获取到额度，请查看探测状态"),r.quota?.available);
     if(kind==="remove")msg(id+" 已删除",true);
     if(kind==="relogin")msg(id+" 已加入重登队列（后台自动执行，见事件面板）",true);
   }catch(e){msg(e.message,false);}finally{BUSY.delete(id);if(DATA)render(DATA);load();}
-});
+}
+$("accounts").addEventListener("click",accountAction);
+$("pool-rows").addEventListener("click",accountAction);
 function setLoginType(){
   const codex=$("acct-type").value==="codex",host=codex?"localhost":"127.0.0.1";
   $("loginhint").textContent=`在本机浏览器完成授权后，复制跳到 ${host}:1455 的完整地址；回调页打不开也可以复制。`;
@@ -2114,7 +2510,7 @@ class Handler(BaseHTTPRequestHandler):
         mt = body.get("max_completion_tokens") or body.get("max_tokens")
         if mt:
             payload["max_output_tokens"] = mt
-        for k in ("temperature", "top_p"):
+        for k in ("temperature", "top_p", "prompt_cache_key", "prompt_cache_retention", "prompt_cache_options"):
             if body.get(k) is not None:
                 payload[k] = body[k]
         session = session_route(body, self.headers)
@@ -2123,20 +2519,17 @@ class Handler(BaseHTTPRequestHandler):
         if body.get("stream"):
             try:
                 stream_chat(self, model, resp,
-                            bool((body.get("stream_options") or {}).get("include_usage")), a, session)
+                            bool((body.get("stream_options") or {}).get("include_usage")), a, session,
+                            tier=payload.get("service_tier"))
             except (ConnectionError, TimeoutError):
                 return
             finally:
                 resp.close()  # Also covers failures while writing the initial headers/chunk.
             log.info("chat model=%s acct=%s stream=1 dur=%.1fs", model, a["id"], now() - t0)
         else:
-            try:
-                structured = (payload.get("text", {}).get("format", {}).get("type") in ("json_schema", "json_object"))
-                result = aggregate_chat(model, resp, require_terminal=structured)
-            except ApiError as e:
-                note_failure(a, quota_cooldown(e.message), e.message, session)
-                raise
-            note_success(a)
+            structured = payload.get("text", {}).get("format", {}).get("type") in ("json_schema", "json_object")
+            result = aggregate_chat(model, resp, require_terminal=structured, acct=a, session=session,
+                                    tier=payload.get("service_tier"))
             self._send(200, result)
             log.info("chat model=%s acct=%s stream=0 dur=%.1fs finish=%s",
                      model, a["id"], now() - t0, result["choices"][0]["finish_reason"])
@@ -2170,7 +2563,7 @@ class Handler(BaseHTTPRequestHandler):
             note_failure(a, cooldown, msg, session)
             raise ApiError(502, msg, "upstream_error")
         # The output may contain opaque encrypted items needed verbatim on the next turn.
-        note_success(a)
+        note_success(a, session, body["model"], "compact", result, body.get("service_tier"))
         self._send(200, result)
 
     def handle_responses(self, body):
@@ -2206,12 +2599,13 @@ class Handler(BaseHTTPRequestHandler):
                     if session and session.single_attempt:
                         err_msg = "single upstream attempt failed"
                     else:
-                        err_msg = extract_err(ev)
-                        note_failure(a, quota_cooldown(err_msg), err_msg, session)
+                        err_msg = note_stream_failure(a, session, ev)
         except (ConnectionError, TimeoutError):
             if not client_stream:
                 raise
-            return  # Client cancelled; the upstream account is not at fault.
+            # We may already have received usage before forwarding the final SSE frame.
+            if completed is None:
+                return  # Client cancelled before a result; the account is not at fault.
         finally:
             resp.close()
         if completed is None:
@@ -2221,7 +2615,7 @@ class Handler(BaseHTTPRequestHandler):
             if not client_stream:
                 raise ApiError(502, err_msg, "upstream_error")
         else:
-            note_success(a)
+            note_success(a, session, model, "responses", completed, payload.get("service_tier"))
             if not client_stream:
                 self._send(200, completed)
         log.info("responses model=%s acct=%s stream=%s dur=%.1fs", model, a["id"],
@@ -2274,7 +2668,8 @@ def capabilities(model):
                     route["source"] = "siwc_fallback" if source == "siwc" else source
     return {"object": "siwc.capabilities", "version": 1, "model": model, "routes": routes,
             "features": {"route_selection": True, "compact": True, "single_attempt": True,
-                         "websocket_delta": WS is not None}}
+                         "websocket_delta": WS is not None,
+                         "websocket_resume": hasattr(WS, "Recovery")}}
 
 
 def aggregate_catalog(accts):
@@ -2306,6 +2701,9 @@ def admin_status():
             "service": "siwc-gateway", "bind": f"{BIND_HOST}:{PORT}",
             "proxy": f"{PROXY_HOST}:{PROXY_PORT}", "time": now(),
             "pending_logins": len(STATE.get("pending_logins", {})),
+            "quota_interval": QUOTA_EVERY,
+            "usage_5h": ROUTES.usage.snapshot(),
+            "usage_total": ROUTES.usage.snapshot(cumulative=True),
             "accounts": [dict(acct_summary(a, loads),
                               client_id=a.get("client_id"),
                               models_fetched_at=a.get("models_fetched_at", 0),
@@ -2496,6 +2894,8 @@ def serve():
         log.error("cannot bind %s:%s; exiting", BIND_HOST, PORT)
         sys.exit(1)
     httpd.daemon_threads = True
+    with LOCK:
+        ROUTES.usage.load_totals(USAGE_PATH)
     threading.Thread(target=refresh_loop, daemon=True, name="refresh").start()
     threading.Thread(target=relogin_loop, daemon=True, name="relogin").start()
     threading.Thread(target=quota_loop, daemon=True, name="quota").start()

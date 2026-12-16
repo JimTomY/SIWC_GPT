@@ -4,6 +4,67 @@
 
 > 后续有独立的 [WebSocket 实现和 SIWC 缓存对照记录](websocket.md)。下方范围、文件数、测试数和已知缺口描述首次上线版本。
 
+<a id="pi-live"></a>
+
+## 2026-12-15：真实 Pi SDK → 已部署网关 → 订阅上游
+
+此次仅检查服务端持续推理与压缩，未部署或重启服务。Pi 1.10.0，Node 24.11.1，合成任务，使用临时工作目录、内存会话，禁用常规工具、Fast、Pi 自动重试和本地自动压缩。网关正常的路由和错误处理仍有效，不保证测试与后续用户请求使用同一个后端。未验证长跑、服务端续期、跨身份连续性或其他 API 入口。
+
+| 项目 | Codex | SIWC |
+| --- | --- | --- |
+| 网关缓存目录 | persistent、clock、86400s | 同左 |
+| HTTP 普通/仅 clock/clock + 24h，单次探测 | 200 / 400 / 400 | 同左 |
+| 真实 Pi 托管原生，HTTP SSE | 400，unsupported tool type: clock | 同左 |
+| WS 同一连接普通请求 → 托管原生请求 | 普通完成 → siwc_ws_rejected | 同左 |
+| 真实 Pi 托管原生，WS | 拒绝，无 reasoning_deadline | 同左 |
+| 真实 Pi 客户端计时，WS | 两轮完成，curr_time 一次，UTC 标记正确 | 同左 |
+| 独立 `/responses/compact` 端点 | 404 | 502（该次探测后首次单次请求还遇到 503，稍后恢复） |
+| 实际使用的 `/responses` 内联压缩 | SSE 和 WS 均有加密项，移除前文后随机码正确 | 同左 |
+
+另在网关主机的独立只读进程中，对 SIWC 通道使用同一内存快照和单次尝试逻辑，对照普通 `/responses` 与 `/responses?beta=true` 的托管请求。两次均为 HTTP 400；仅补 query 不解决该入口问题。未更改线上请求路由或服务。
+
+WS 适配器的 HTTP 200 只是将 WS 帧适配成 SSE 的外层状态，错误帧不代表生成成功。WS 拒绝原因未透传，不能把 HTTP 的字段级错误直接当作 WS 证据。工具和价格表声明都不是服务端授权。只有托管 `reasoning_deadline` 与一次成功的本地工具往返才能通过 native 验证。未尝试通过换账号或伪造计时项来获取能力。
+
+**内联压缩验证**：在旧助手消息里放随机项目码和合成填充，阈值 2048。首轮收到具有非空 encrypted_content 的 compaction 项，下一轮上送内容无项目码明文，回答精确命中。以下是每次独立测试的首轮 → 续轮数值，不是平均值，也不是同一上下文的计费 A/B。
+
+| 合成场景 | `input` 数组 JSON 字节 | 上游报告的输入 tokens |
+| --- | ---: | ---: |
+| Codex SSE | 19,166 → 4,958 | 2,507 → 202 |
+| SIWC WS | 19,166 → 4,662 | 2,484 → 180 |
+| Codex WS，客户端计时 + 压缩 + 工具回传 | 19,594 → 7,179 | 2,718 → 455 |
+| SIWC WS，客户端计时 + 压缩 + 工具回传 | 19,594 → 7,519 | 2,744 → 480 |
+
+组合测试同时验证随机项目码与本轮工具返回的准确 UTC 时间。两轮均回报 `effort=disabled`，均无托管 deadline。另测把填充放在**用户**消息时，Codex WS 和 SIWC SSE 的续轮都准确恢复标记，数组字节也减少，但报告的输入 token 分别从 2,472 到 2,541、2,464 到 2,537，并再次发生压缩。不要假定上传变小一定节约 token，避免极低阈值。
+
+### 显式复测
+
+在仓库根目录用 Git Bash，`PI_SDK_PATH` 指向已安装 Pi 包。使用该 Pi 配置的 `gxy-gpt`，加载本仓库扩展而非用户所有扩展。每次只选一条通道、一种传输、一项检查，真实消耗额度；`native` 在当前入口预计非零退出。不要对生产环境自动循环。输出只含状态分类、布尔值和计量。独立端点不作为自动回退。
+
+```bash
+export PI_SDK_PATH="$(npm root -g)/@earendil-works/pi-coding-agent"
+node tools/siwc_pi_verify.mjs --live codex sse native
+# 可选参数：siwc|codex、ws|sse、native|client|compact|combined
+```
+
+参考：[Persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning) · [内联压缩](https://developers.openai.com/api/docs/guides/compaction) · [Codex 对 persistent 的 effort 映射](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/openai_models/reasoning_effort.rs)。
+
+## Persistent 复测
+
+**结论：订阅 HTTP 入口拒绝公开协议必需的托管 `clock`；Codex 风格的客户端计时和普通函数续轮可用，两者不是同一种能力。** 2026-12-14，分别固定一个授权 Codex 和一个 SIWC 身份，从网关所在机器直接检查上游 Responses SSE 的脱敏结果，排除网关错误归一化干扰。每通道 6 次合成请求，每次最多 256 个输出 token，不换号、不续期、不执行外部操作。使用 `store:false`，从首轮包含 `reasoning.encrypted_content`；未请求 Fast 或后台模式。
+
+| 请求 | Codex | SIWC |
+|---|---|---|
+| 基线 | 200，OK | 200，OK |
+| 公开 `clock` + `reasoning.experimental.persistent.deadline="24h"` | 400 | 400 |
+| 仅托管 `clock` | 400，工具类型不支持 | 400，同左 |
+| 仅公开 deadline | 400，`tools` 需包含 `clock` | 400，同左 |
+| `effort:"disabled"` + 90 秒客户端预算提示 + 普通 `curr_time` 函数 | 200，调用函数 | 200，调用函数 |
+| 同一身份原序回放并提交函数结果 | 200，正确返回工具内随机标记 | 200，同左 |
+
+成功响应共报告 640 输入、54 输出 token。最后两轮两侧都回报 `reasoning.effort="disabled"`，**未返回** `reasoning_deadline`，这些短题的 reasoning tokens 均为 0。它们只证明了协议接受与工具往返，不能证明实际长期推理、任务质量、后台执行或 24h 的服务端授权。未做任何真实长跑或线上 WS 同项测试；不能外推到其他账号、官方 API Key 或不同入口。
+
+[公开 Responses 文档](https://developers.openai.com/api/docs/guides/persistent-reasoning)要求托管时钟、`24h`、不设固定 effort；`background` 是可选的。另查 Codex 0.177.4 源码：[effort 映射](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/protocol/src/openai_models/reasoning_effort.rs)、[客户端预算和时间提醒](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/session/time_reminder.rs)、[多轮请求快照](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/tests/suite/snapshots/all__suite__scenarios__persistent_deadline_refreshes_only_on_new_turns.snap)。Pi 的 [`/persistent client`](astra-native.md#客户端计时实验) 仅借鉴其客户端机制，使用普通函数、固定时限，不照搬其工具命名空间、动态续期和调度。Pi CLI 的 HTTP/WS 回环测试验证了工具执行、WS 增量回传和普通任务恢复；不能当作线上端到端证据。
+
 ## 发布后抽检（2026-12-14）
 
 核心脚本已备份并原子替换，账号清单及网关密钥一致。匿名能力查询返回 401，认证查询与健康检查返回 200。模型目录正常刷新出 13 项，两条通道都独立列出了 Astra，目录刷新耗时约 25 秒。建议优先改为后台刷新并保留上一版有效目录，不要在请求路径上等所有账号。

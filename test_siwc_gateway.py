@@ -199,6 +199,14 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(s['profile']['country'], 'US')
         self.assertEqual(gw.acct_summary(a)['quota_summary']['primary']['used_percent'], 12)
 
+    def test_profile_only_is_not_a_successful_quota_probe(self):
+        acct = self.add_codex('codex')
+        with patch.object(gw, 'http_req', side_effect=[(401, {}, b'{}'), (200, {}, b'{"object":"user"}')]):
+            q = gw.probe_quota(acct)
+        self.assertFalse(q['available'])
+        self.assertIsNone(q['summary'])
+        self.assertEqual(gw.admin_status()['accounts'][0]['quota']['sources'][gw.CHATGPT_API+'/wham/usage']['status'], 401)
+
     def test_refresh_persists_rotated_token_and_preserves_unrotated(self):
         codex = gw.new_account(tokens(), gw.CODEX_CLIENT_ID, account_type='codex')
         siwc = gw.new_account(tokens(), 'oaiapp_test')
@@ -444,9 +452,14 @@ class GatewayTests(unittest.TestCase):
             self.assertIs(self.routed_account('other'), second)
             gw.Handler.handle_responses(handler, {'model': 'test', 'input': 'hello', 'stream': True})
             self.assertEqual(get.call_args.args[0].get_header('Chatgpt-account-id'), second['account_id'])
+            cache = {'prompt_cache_key': 'pi', 'prompt_cache_retention': 'in_memory',
+                     'prompt_cache_options': {'comparison_response_id': 'prev'}}
             gw.Handler.handle_chat(handler, {'model': 'test', 'messages': [{'role': 'user', 'content': 'hi'}],
-                                            'stream': True, 'prompt_cache_key': 'pi'})
-            self.assertEqual(get.call_args.args[0].get_header('Chatgpt-account-id'), first['account_id'])
+                                            'stream': True, **cache})
+            req = get.call_args.args[0]
+            self.assertEqual(req.get_header('Chatgpt-account-id'), first['account_id'])
+            self.assertEqual({k: json.loads(req.data)[k] for k in cache}, cache)
+            self.assertEqual(req.get_header('Session_id'), gw.upstream_headers(first)['session_id'])
         self.assertEqual(gw.session_route({}, {'x-session-id': 'pi'}).key, gw.session_route(body).key)
         self.assertIsNone(gw.session_route({'prompt_cache_key': 1}, {'x-client-request-id': 'unique'}))
         prefix = 'p' * 64
@@ -502,6 +515,17 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(first['failures'], 0)
             self.assertIs(gw.account_order(gw.session_route(body))[0], first)
 
+    def test_usage_counts_received_terminal_even_if_forwarding_disconnects(self):
+        account = self.add_codex('first')
+        handler = CaptureHandler()
+        event = {'type': 'response.incomplete', 'response': {'status': 'incomplete',
+                 'usage': {'input_tokens': 20, 'output_tokens': 3}}}
+        with patch.object(gw, 'upstream_open', return_value=sse_response(event)), \
+             patch.object(handler.wfile, 'write', side_effect=BrokenPipeError):
+            gw.Handler.handle_responses(handler, {'model': 'gpt-6', 'input': 'hello', 'stream': True})
+        self.assertEqual((account['successes'], account['failures']), (1, 0))
+        self.assertEqual(gw.admin_status()['usage_total']['overall']['total']['total_tokens'], 23)
+
     def test_truncated_stream_fails_without_replaying_and_complete_stream_stops_at_done(self):
         first, second = self.add_codex('first'), self.add_codex('second')
         body = {'model': 'test', 'input': 'hello', 'stream': True, 'prompt_cache_key': 'pi'}
@@ -525,7 +549,37 @@ class GatewayTests(unittest.TestCase):
         with patch.object(gw, 'upstream_open', return_value=resp):
             gw.Handler.handle_responses(handler, body)
         self.assertEqual(handler.wfile.getvalue(), raw)
-        self.assertEqual(second['successes'], 1)
+        # An interruption alone isn't evidence that the account needs replacing.
+        self.assertEqual((first['successes'], second['successes']), (1, 0))
+
+    def test_ambiguous_post_and_non_account_errors_do_not_replay_or_rotate(self):
+        first, second = self.add_codex('first'), self.add_codex('second')
+        for error in [TimeoutError(), ConnectionResetError(),
+                      *(HTTPError('mock', code, 'error', {}, io.BytesIO(b'error')) for code in (404, 422, 500, 504))]:
+            with self.subTest(error=error), patch.object(gw, 'upstream_open', side_effect=error) as send:
+                with self.assertRaises(gw.ApiError):
+                    self.routed_account('warm')
+                send.assert_called_once()
+                self.assertFalse(gw.ROUTES.in_flight)
+                self.assertFalse(first['cooldown_until'])
+                self.assertIs(gw.account_order(gw.session_route({'prompt_cache_key': 'warm'}))[0], first)
+        self.assertEqual(second['failures'], 0)
+
+    def test_sse_schema_failure_keeps_pin_but_explicit_limit_code_rebinds(self):
+        first, second = self.add_codex('first'), self.add_codex('second')
+        stamp = gw.now()
+        body = {'model': 'test', 'input': 'hello', 'stream': True, 'prompt_cache_key': 'warm'}
+        for code, expected in [('context_length_exceeded', first), ('usage_limit_reached', second)]:
+            error = {'code': code, 'message': 'request refused', 'resets_at': stamp + 3600}
+            event = {'type': 'response.failed', 'response': {'error': error}}
+            with patch.object(gw, 'now', return_value=stamp), patch.object(
+                    gw, 'upstream_open', return_value=sse_response(event)) as send:
+                gw.Handler.handle_responses(CaptureHandler(), body)
+                send.assert_called_once()
+                self.assertIs(gw.account_order(gw.session_route(body))[0], expected)
+        self.assertEqual(first['cooldown_until'], stamp + 3600)
+        self.assertFalse(gw.admin_status()['usage_5h']['overall'])
+        self.assertFalse(gw.admin_status()['usage_total']['overall'])
 
     def test_upstream_413_keeps_session_and_does_not_replay_or_cool_down(self):
         first, second = self.add_codex('first'), self.add_codex('second')
@@ -592,6 +646,171 @@ class GatewayTests(unittest.TestCase):
                     a, resp = gw.open_upstream({'model': 'test'})
                     resp.close()
                 self.assertIs(a, backup)
+
+    def test_usage_aggregates_real_terminals_and_distinguishes_switches_and_tiers(self):
+        first, second = self.add_codex('first'), self.add_codex('second')
+        handler = CaptureHandler()
+        sent = []
+        handler._send = lambda code, obj: sent.append((code, obj))
+        base = {'model': 'gpt-6.3-astra', 'prompt_cache_key': 'private-session', 'service_tier': 'priority'}
+        chat = dict(base, messages=[{'role': 'user', 'content': 'private-text'}])
+        responses = dict(base, input='private-text')
+
+        def terminal(n, cached=None, tier='default'):
+            usage = {'input_tokens': n, 'output_tokens': 40, 'output_tokens_details': {'reasoning_tokens': 11}}
+            if cached is not None:
+                usage['input_tokens_details'] = {'cached_tokens': cached}
+            return {'type': 'response.completed', 'response': {'id': 'private-id', 'output': [],
+                    'status': 'completed', 'usage': usage, 'service_tier': tier}}
+
+        # The Chat client didn't request a usage chunk. Still count upstream usage once.
+        with patch.object(gw, 'upstream_open', side_effect=[sse_response(terminal(100, 0)),
+                sse_response(terminal(1900, 1800)), sse_response(terminal(400)),
+                sse_response(terminal(2500, 0, 'priority'), terminal(2500, 0, 'priority'))]):
+            gw.Handler.handle_chat(handler, chat)
+            gw.Handler.handle_chat(handler, dict(chat, stream=True))
+            gw.Handler.handle_responses(handler, responses)
+            first['cooldown_until'] = gw.now() + 600
+            gw.Handler.handle_responses(handler, dict(responses, stream=True))
+        self.assertEqual([code for code, _ in sent], [200, 200])
+        self.assertEqual(sent[0][1]['usage'], {'prompt_tokens': 100, 'completion_tokens': 40, 'total_tokens': 140,
+                         'completion_tokens_details': {'reasoning_tokens': 11},
+                         'prompt_tokens_details': {'cached_tokens': 0}})
+        usage = gw.admin_status()['usage_5h']
+        stats = usage['overall']
+        self.assertEqual(stats['total'], {'responses': 4, 'input_tokens': 4900, 'cached_tokens': 1800,
+                         'measured_input_tokens': 4500, 'cache_reports': 3, 'output_tokens': 160,
+                         'reasoning_tokens': 44, 'total_tokens': 5060, 'usage_reports': 4, 'cache_hits': 1,
+                         'uncached_tokens': 2700, 'unreported_input_tokens': 400, 'cache_hit_percent': 40})
+        lifetime = gw.admin_status()['usage_total']
+        self.assertEqual(lifetime['overall'], stats)
+        self.assertEqual(lifetime['accounts']['first']['total_tokens'], 2520)
+        self.assertEqual(lifetime['accounts']['first']['cache_hit_percent'], 90)
+        self.assertEqual(lifetime['accounts']['second']['total_tokens'], 2540)
+        self.assertEqual(lifetime['accounts']['second']['cache_hit_percent'], 0)
+        self.assertEqual(lifetime['providers']['codex'], stats['total'])
+        self.assertEqual(lifetime['models']['gpt-6.3-astra'], stats['total'])
+        self.assertEqual({k: row['responses'] for k, row in lifetime['cache'].items()},
+                         {'hit': 1, 'miss': 2, 'unknown': 1})
+        self.assertNotIn('cache_hit_percent', lifetime['cache']['unknown'])
+        self.assertEqual(stats['same']['responses'], 2)
+        self.assertEqual(stats['same']['measured_input_tokens'], 1900)
+        self.assertEqual(stats['switched']['input_tokens'], 2500)
+        self.assertEqual(stats['other']['responses'], 1)
+        self.assertEqual(usage['channels']['codex:chat']['responses'], 2)
+        self.assertEqual(usage['accounts'][second['id']]['responses'], 1)
+        self.assertEqual(usage['tiers']['codex:priority:default']['responses'], 3)
+        self.assertEqual(usage['tiers']['codex:priority:priority']['responses'], 1)
+        self.assertNotIn('private-', json.dumps(gw.admin_status()))
+        self.assertNotIn('usage_5h', gw.status_obj())
+        self.assertNotIn('usage_total', gw.status_obj())
+        self.assertNotIn('measured_input_tokens', self.store.read_text())
+        gw.remove_account(first['id'])
+        self.assertNotIn(first['id'], gw.admin_status()['usage_5h']['accounts'])
+
+    def test_usage_survives_restart_without_reusing_removed_account_attribution(self):
+        path = self.store.with_name('token_usage.json')
+        gw.ROUTES.usage.load_totals(str(path))
+        acct = self.add_codex('first')
+        route = gw.session_route({'prompt_cache_key': 'private-session'})
+        result = {'id': 'private-id', 'output': ['private-text'], 'service_tier': 'private-tier',
+                  'usage': {'input_tokens': 100, 'output_tokens': 5, 'total_tokens': 105,
+                            'input_tokens_details': {'cached_tokens': 80}}}
+        gw.note_success(acct, route, 'private-model', 'responses', result)
+        before = gw.admin_status()['usage_total']
+        self.assertFalse(before['storage_error'])
+        self.assertTrue(before['since'])
+        saved = path.read_text()
+        for text in ('private-', 'initial-rt', 'example.invalid', 'access_token', 'session'):
+            self.assertNotIn(text, saved)
+        self.assertNotIn('measured_input_tokens', self.store.read_text())
+        if os.name != 'nt':
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+        gw.STATE = gw.load_state()
+        gw.ROUTES = gw.SessionRoutes()
+        gw.ROUTES.usage.load_totals(str(path))
+        self.assertEqual(gw.admin_status()['usage_total'], before)
+        self.assertFalse(gw.admin_status()['usage_5h']['overall'])
+        old = gw.find_account('first')
+        gw.remove_account('first')
+        self.assertNotIn('first', path.read_text())
+        new = gw.new_account(tokens(), 'oaiapp_new', acct_id='first')
+        gw.note_success(old, route, 'gpt-6.3-astra', 'responses', {'usage': {'total_tokens': 7}})
+        gw.note_success(new, None, 'gpt-6.3-astra', 'chat', {'usage': {'input_tokens': 12, 'output_tokens': 2}})
+        restored = gw.UsageWindow(10)
+        restored.load_totals(str(path))
+        stats = restored.snapshot(cumulative=True)
+        self.assertEqual(stats['since'], before['since'])
+        self.assertEqual(stats['overall']['total']['total_tokens'], 126)
+        self.assertEqual(stats['overall']['removed']['total_tokens'], 112)
+        self.assertEqual(stats['accounts']['first']['total_tokens'], 14)
+        self.assertEqual(stats['providers']['siwc'], stats['accounts']['first'])
+        self.assertEqual(stats['providers']['codex'], stats['overall']['removed'])
+        self.assertEqual(before['accounts']['first']['total_tokens'], 105)
+
+    def test_usage_storage_failure_does_not_replace_history_or_fail_inference(self):
+        path = self.store.with_name('token_usage.json')
+        account = self.add_codex('first')
+        path.write_text('broken history')
+        with self.assertLogs(gw.log, 'WARNING'):
+            gw.ROUTES.usage.load_totals(str(path))
+        gw.note_success(account, None, 'gpt-6', 'chat', {'usage': {'total_tokens': 40}})
+        stats = gw.admin_status()['usage_total']
+        self.assertTrue(stats['storage_error'])
+        self.assertEqual(stats['overall']['total']['total_tokens'], 40)
+        self.assertEqual(path.read_text(), 'broken history')
+
+        # A transient write error is retried on the next result, with both samples.
+        path.unlink()
+        meter = gw.UsageWindow(10)
+        meter.load_totals(str(path))
+        with self.assertLogs(gw.log, 'WARNING'), patch.object(gw, 'write_json', side_effect=OSError):
+            meter.record(account, None, 'gpt-6', 'chat', {'usage': {'total_tokens': 30}})
+        self.assertTrue(meter.snapshot(cumulative=True)['storage_error'])
+        meter.record(account, None, 'gpt-6', 'chat', {'usage': {'total_tokens': 10}})
+        self.assertFalse(meter.snapshot(cumulative=True)['storage_error'])
+        restored = gw.UsageWindow(10)
+        restored.load_totals(str(path))
+        self.assertEqual(restored.snapshot(cumulative=True)['overall']['total']['total_tokens'], 40)
+
+    def test_usage_keeps_missing_partial_and_zero_distinct(self):
+        meter = gw.UsageWindow(10)
+        acct = self.add_codex('first')
+        for usage in (None, 'bad', {'input_tokens': True, 'output_tokens': -1, 'total_tokens': 2**53},
+                      {'input_tokens': 80, 'total_tokens': 90}, {'total_tokens': 25},
+                      {'output_tokens': 10, 'output_tokens_details': {'reasoning_tokens': 11}},
+                      {'input_tokens': 0, 'input_tokens_details': {'cached_tokens': 0}, 'output_tokens': 0}):
+            meter.record(acct, None, 'gpt-6', 'responses', {'usage': usage})
+        total = meter.snapshot()['overall']['total']
+        self.assertEqual((total['responses'], total['usage_reports'], total['partial_reports']), (7, 4, 3))
+        self.assertEqual((total['total_tokens'], total['input_tokens'], total['output_tokens']), (125, 80, 10))
+        self.assertEqual((total['cache_reports'], total['cached_tokens'], total['unreported_input_tokens']), (1, 0, 80))
+        self.assertNotIn('reasoning_tokens', total)
+        self.assertNotIn('cache_hit_percent', total)
+
+    def test_usage_expires_bounds_history_and_skips_invalid_cache_reports(self):
+        a = self.add_codex('first')
+        meter = gw.UsageWindow(capacity=2)
+        with patch.object(gw.time, 'monotonic', return_value=0) as clock:
+            for i, value in enumerate((True, -1, 101, '50', None)):
+                route = gw.session_route({'prompt_cache_key': str(i)})
+                meter.record(a, route, 'test', 'responses', {'service_tier': 'private-tier', 'usage': {
+                    'input_tokens': 100, 'input_tokens_details': {'cached_tokens': value}}}, ['private-tier'])
+            self.assertEqual(len(meter.previous), 2)
+            before = meter.snapshot()
+            self.assertNotIn('private-tier', json.dumps(before))
+            self.assertNotIn('cached_tokens', before['overall']['total'])
+            self.assertEqual(before['overall']['total']['input_tokens'], 500)
+            clock.return_value = 299 * 60
+            meter.record(a, route, 'test', 'responses', {})
+            self.assertEqual(meter.snapshot()['overall']['same']['responses'], 1)
+            clock.return_value = 300 * 60
+            self.assertEqual(meter.snapshot()['overall']['total'], {'responses': 1})
+            clock.return_value += 300 * 60
+            self.assertFalse(meter.snapshot()['overall'])
+            self.assertFalse(meter.previous)
+            self.assertEqual(meter.snapshot(cumulative=True)['overall']['total']['total_tokens'], 500)
 
     def test_stream_chat_finish_reason_matches_outcome(self):
         gw.new_account(tokens(), 'oaiapp_backup')

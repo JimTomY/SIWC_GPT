@@ -4,7 +4,7 @@ import {mkdtemp,writeFile,rm,readFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import install from '../siwc-astra/index.ts';
-import {defaults, transform, Replay, Capture, MODEL, PROVIDER, API, catalogSummary} from '../siwc-astra/protocol.mjs';
+import {defaults, transform, Replay, Capture, MODEL, PROVIDER, API, catalogSummary, CLIENT_CLOCK, clientRequest, hasDeadline} from '../siwc-astra/protocol.mjs';
 import {parseMedia, attachment, saveImage} from '../siwc-astra/media.mjs';
 
 const model={provider:PROVIDER,api:API,id:MODEL,baseUrl:'http://127.0.0.1:1/v1',contextWindow:872000};
@@ -22,8 +22,11 @@ function harness() {
     const events={},commands={},ui=[],sent=[],active=['read','subagent'];
     const ctx={model:{...model},isIdle:()=>true,hasUI:true,hasPendingMessages:()=>false,abort(){ctx.aborted=true;},
         ui:{setStatus:()=>{},notify:message=>ui.push(message)}};
-    const api={on:(ev,cb)=>{events[ev]=cb;},registerCommand:(k,v)=>{commands[k]=v.handler;},
-        sendUserMessage:m=>sent.push(m),getActiveTools:()=>active};
+    ctx.sessionManager={getSessionFile:()=>undefined,getBranch:()=>[],getSessionId:()=>'fixture'};
+    const tools=new Map();
+    const api={getSettings:()=>({}),appendEntry:()=>{},on:(ev,cb)=>{events[ev]=cb;},registerCommand:(k,v)=>{commands[k]=v.handler;},
+        sendUserMessage:m=>sent.push(m),getActiveTools:()=>active,getAllTools:()=>[...tools.values()],
+        registerTool:t=>tools.set(t.name,t),setActiveTools:names=>active.splice(0,active.length,...names)};
     install(api);
     const emit=(ev,e={})=>events[ev](e,ctx);
     const cmd=(name,arg='')=>commands[name](arg,ctx);
@@ -31,7 +34,7 @@ function harness() {
     const reply=(text,outcome='completed',tokens=5)=>emit('turn_end',{outcome,message:{role:'assistant',usage:{output:tokens},stopReason:'stop',content:[{type:'text',text}],responseId:'test'}});
     const settle=(opts={})=>emit('agent_before_settle',{outcome:'completed',entries:[],continue:false,context:{llmMessages:[{role:'assistant'}],pendingMessages:[],canContinue:false},...opts});
     const request=(payload=base)=>emit('before_provider_request',{payload});
-    return {emit,cmd,begin,reply,settle,request,ctx,ui,active,sent};
+    return {emit,cmd,begin,reply,settle,request,ctx,ui,active,sent,tools};
 }
 
 test('dormant by default and scoped to an exact provider, API and model',async()=>{
@@ -88,12 +91,23 @@ test('invalid, unsolicited, repeated, error and truncated streams cannot introdu
 });
 
 test('compact + hosted tools survive in-order with encrypted item and fresh config only when enabled',()=>{
-    const r=new Replay();const s={...defaults(),threshold:250000,tools:[{type:'web_search'}]};
+    const r=new Replay();const s={...defaults(),compaction:{mode:'fixed',threshold:250000},tools:[{type:'web_search'}]};
     const output=[{type:'web_search_call',id:'ws_1'},message,{type:'compaction',id:'abc',encrypted_content:'opaque'},
         {type:'configuration_update',reasoning:{effort:'high'}}];
     r.record({id:'r',output},s,false);const p=transform({...base,input:[user,message]},s,r,false);
     assert.deepEqual(p.input,[user,...output]);assert.deepEqual(p.context_management,[{type:'compaction',compact_threshold:250000}]);
     assert.equal(p.tools.at(-1).type,'web_search');
+});
+
+test('original applies to attachments and tool results by default, auto opts out until reset',async()=>{
+    const h=harness();await h.begin();
+    const picture={type:'input_image',image_url:'data:image/png;base64,AA==',detail:'auto'};
+    const p={...base,input:[{role:'user',content:[picture]},{type:'function_call_output',call_id:'c1',output:[picture]}]};
+    const first=h.request(p);
+    assert.equal(first.input[0].content[0].detail,'original');
+    assert.equal(first.input[1].output[0].detail,'original');assert.equal(picture.detail,'auto');
+    await h.cmd('vision','auto');assert.equal(h.request(p),undefined);
+    await h.cmd('astra-reset');await h.begin();assert.equal(h.request(p).input[0].content[0].detail,'original');
 });
 
 test('vision, developer, schema, verbosity, and service tier switches preserve unrelated fields',()=>{
@@ -173,6 +187,59 @@ test('native tool loop aborts without an observed deadline or if its anchor vani
             assert(h.ctx.aborted);assert(h.ui.some(t=>t.includes('已中止')));
         }
     } finally {globalThis.fetch=originalFetch;}
+});
+
+test('only a real deadline item counts as hosted evidence, never a local duration or effort echo',()=>{
+    for(const value of ['24h','unknown','2026-12-15T12:00:00',null,0]) assert(!hasDeadline({...deadline,deadline:value}));
+    assert(hasDeadline({...deadline,deadline:'2030-01-01T00:00:00Z'}));
+    assert(!hasDeadline({type:'function_call',name:'curr_time',deadline:1800000000}));
+});
+
+const clientPayload={...base,tools:[tool,{type:'function',name:CLIENT_CLOCK}]};
+test('client budget is stable across retries and tool rounds, independent of hosted Persistent',async t=>{
+    const start=Date.parse('2026-12-14T12:00:00Z');
+    t.mock.timers.enable({apis:['Date','setTimeout'],now:start});
+    const h=harness();await h.cmd('fast','on');await h.cmd('persistent','client 2');
+    assert(!h.active.includes(CLIENT_CLOCK));await h.begin();assert(h.active.includes(CLIENT_CLOCK));
+    const req=h.request(clientPayload);
+    assert.equal(req.reasoning.effort,'disabled');assert.equal(req.service_tier,undefined);
+    assert(!req.reasoning.experimental);assert.equal(req.input[0].role,'developer');
+    assert.match(req.input[0].content,/12:02:00.000Z/);assert.deepEqual(base.input,[user]);
+    assert.equal(req.tools.filter(t=>t.type==='clock').length,0);
+    h.emit('turn_start');h.emit('session_compact');t.mock.timers.tick(30000);
+    const clock=h.tools.get(CLIENT_CLOCK);
+    assert.match((await clock.execute()).content[0].text,/90 seconds remaining/);
+    const again=h.request({...clientPayload,input:[user,call,{type:'function_call_output',call_id:'c1',output:'ok'}]});
+    assert.deepEqual(again.input.slice(0,req.input.length),req.input);
+    h.reply('finished'+marker);assert.equal(h.settle(),undefined);
+    t.mock.timers.tick(89999);assert(!h.ctx.aborted);t.mock.timers.tick(1);assert(h.ctx.aborted);
+    h.emit('agent_settled',{aborted:true});assert(!h.active.includes(CLIENT_CLOCK));await assert.rejects(clock.execute());
+    await h.begin();assert.equal(h.request().reasoning.effort,'max');assert.equal(h.request().service_tier,'priority');
+});
+
+test('client clock is removed on cancellation, next user input, reset or settle without disturbing other tools',async t=>{
+    t.mock.timers.enable({apis:['Date','setTimeout']});
+    for(const end of ['off','stop','agent_settled','session_tree','model_select','session_shutdown','queued']) {
+        const h=harness();await h.cmd('persistent','client');await h.begin();h.active.push('other');
+        if (end==='off' || end==='stop') await h.cmd('persistent',end);
+        else if (end==='queued') for(let i=0;i<2;i++)h.emit('message_start',{message:{role:'user'}});
+        else h.emit(end);
+        assert.deepEqual(h.active,['read','subagent','other']);t.mock.timers.tick(31*60000);
+        assert.equal(!!h.ctx.aborted,end==='stop',end);assert.equal(h.request(),undefined);
+    }
+});
+
+test('client clock rejects conflicts, missing tools and invalid budgets without changing ordinary requests',async()=>{
+    for (const arg of ['client 0','client -1','client 1441','client 1.5']) {
+        const h=harness();await h.cmd('persistent',arg);await h.begin();assert.equal(h.request(),undefined);
+    }
+    const h=harness();h.tools.set(CLIENT_CLOCK,{name:CLIENT_CLOCK});await h.cmd('persistent','client');
+    await h.begin();assert(!h.active.includes(CLIENT_CLOCK));assert.equal(h.request(),undefined);
+    for(const request of [base,{...clientPayload,tools:[...clientPayload.tools,{type:'clock'}]},
+        {...clientPayload,reasoning:{experimental:{persistent:{deadline:'24h'}}}},
+        {...clientPayload,input:[user,{type:'configuration_update',reasoning:{effort:'max'}}]}]) {
+        assert.equal(clientRequest(request,1,60001),undefined);
+    }
 });
 
 test('local Ultra requires the existing active tool; it never changes wire effort',async()=>{

@@ -126,9 +126,18 @@ class NativeProbeTests(unittest.TestCase):
                     self.assertFalse(body["stream"] or body["store"])
                     if feature == "fast":
                         self.assertEqual(body["service_tier"], "priority")
-                    elif feature == "persistent":
-                        self.assertEqual(body["reasoning"], {"experimental": {"persistent": {"deadline": "24h"}}})
-                        self.assertEqual(body["tools"], [{"type": "clock"}])
+                    elif feature in ("persistent", "clock", "client-clock"):
+                        self.assertEqual(body["include"], ["reasoning.encrypted_content"])
+                        if feature == "client-clock":
+                            self.assertEqual(body["reasoning"], {"effort": "disabled", "summary": "auto"})
+                            self.assertEqual(body["tools"][0]["type"], "function")
+                            self.assertEqual(body["tools"][0]["name"], "curr_time")
+                        else:
+                            self.assertEqual(body["tools"], [{"type": "clock"}])
+                            if feature == "persistent":
+                                self.assertEqual(body["reasoning"], {"experimental": {"persistent": {"deadline": "24h"}}})
+                            else:
+                                self.assertNotIn("reasoning", body)
                     elif feature == "verbosity":
                         self.assertEqual(body["text"]["verbosity"], "low")
                     elif feature == "strict":
@@ -150,11 +159,23 @@ class NativeProbeTests(unittest.TestCase):
                 ("persistent", dict(completed(), reasoning_deadline=1800000000), "accepted"),
                 ("persistent", dict(completed(), output=[{"type": "reasoning_deadline", "deadline": 1800000000}]), "verified"),
                 ("persistent", dict(completed(), output=[{"type": "reasoning_deadline"}]), "accepted"),
+                ("persistent", dict(completed(), output=[{"type": "reasoning_deadline", "deadline": "24h"}]), "accepted"),
+                ("persistent", dict(completed(), output=[{"type": "reasoning_deadline", "deadline": "not-a-date"}]), "accepted"),
+                ("persistent", dict(completed(), output=[{"type": "reasoning_deadline", "deadline": "2030-01-01T00:00:00Z"}]), "verified"),
                 ("fast", dict(completed(), service_tier="priority"), "accepted"),
                 ("baseline", dict(completed(), status="incomplete"), "unknown"),
                 ("baseline", {"error": PRIVATE}, "unknown")):
             report = self.invoke(live(feature), response(handshake()), response(obj))
             self.assertEqual(report["status"], status)
+
+    def test_client_clock_is_not_a_verified_hosted_deadline(self):
+        obj = dict(completed(), reasoning={"effort": "disabled"}, output=[
+            {"type": "function_call", "name": "curr_time", "call_id": PRIVATE, "arguments": "{}"}])
+        report = self.invoke(live("client-clock"), response(handshake()), response(obj))
+        self.assertEqual(report["status"], "accepted")
+        self.assertEqual(report["evidence"], "client_clock_call_and_effort_echo")
+        self.assertEqual(probe.classify(obj, "persistent"), ("accepted", "no_reasoning_deadline"))
+        self.assertEqual(probe.classify(dict(obj, reasoning=None), "client-clock"), ("accepted", "completed_only"))
 
     def test_fast_reports_observed_tier_without_claiming_speed(self):
         for tier, expected in (("default", "default"), ("priority", "priority"), (PRIVATE, None)):

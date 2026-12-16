@@ -7,6 +7,7 @@ import base64
 import hashlib
 import io
 import json
+import secrets
 import select
 import socket
 import ssl
@@ -22,6 +23,9 @@ from wsproto.utilities import ProtocolError
 
 MODEL = 'gpt-6.3-astra'
 LIMIT = 128 * 1024 * 1024
+UPLOAD_LIMIT = 120
+UPLOAD_IDLE = 30
+DETACH_GRACE = 45
 IDLE = 240
 MAX_AGE = 40 * 60
 SLOTS = threading.BoundedSemaphore(12)
@@ -38,7 +42,8 @@ class Refused(Exception):
 
 
 class Closed(Exception):
-    pass
+    def __init__(self, clean=False):
+        self.clean = clean
 
 
 def encode(value):
@@ -72,7 +77,7 @@ class Socket:
             elif isinstance(event, ws.Pong):
                 continue
             elif isinstance(event, ws.CloseConnection):
-                raise Closed()
+                raise Closed(clean=event.code in (1000, 1001, 1005))
             elif isinstance(event, ws.TextMessage):
                 self.size += len(event.data.encode('utf-8'))
                 if self.size > self.limit:
@@ -194,6 +199,9 @@ def client_error(event):
 
 def reject(client, gw, account, session, event, *, before_response):
     message = client_error(event)
+    if message['code'] == 'previous_response_not_found' and not before_response:
+        # A failed/started response must not look like a safely rejected reference.
+        message = client_error({})
     if message['code'] == 'siwc_ws_busy':
         # Reserve before Pi's backoff (which may outlast a short Retry-After).
         # Only the latest owner may move the pin. Never forward a delta elsewhere.
@@ -207,7 +215,7 @@ def reject(client, gw, account, session, event, *, before_response):
     client.send_json(message)
 
 
-def record(gw, account, session, event):
+def record(gw, account, session, event, delta=False, tier=None):
     response = event.get('response') or {}
     failed = event['type'] in ('error', 'response.failed') or response.get('status') == 'failed'
     if failed:
@@ -225,62 +233,255 @@ def record(gw, account, session, event):
                 account['failures'] = account.get('failures', 0) + 1
                 gw.save_state()
     else:
-        gw.note_success(account)
+        gw.note_success(account, session, MODEL, 'ws_delta' if delta else 'ws_full', response, tier)
     return not failed
 
 
+# Opt-in, process-local downstream recovery. Only sanitized outbound frames are
+# retained; no create, prompt, upstream connection or account lives in this map.
+# A lookup is read-only: missing/expired state is NEVER proof of non-submission.
+class Recovery:
+    changed = threading.Condition()
+    entries = {}
+    TTL = 60
+    MAX_ENTRIES = 24
+    MAX_BYTES = 4 * 1024 * 1024
+    MAX_FRAMES = 8192
+
+    @staticmethod
+    def scope(headers):
+        sid = headers.get('session-id')
+        if not sid or not sid.strip():
+            raise ValueError('recovery requires session-id')
+        return hashlib.sha256(encode([headers.get('Authorization'), sid,
+                                      headers.get('X-SIWC-Upstream')]).encode()).digest()
+
+    def __init__(self, headers):
+        self.scope_key = self.scope(headers)
+        self.id = secrets.token_hex(24)
+        self.frames = []
+        self.size = 0
+        self.done = self.submitted = self.cancelled = False
+        self.readers = 0
+        self.expiry = None
+        with self.changed:
+            if len(self.entries) >= self.MAX_ENTRIES:
+                # There are fewer relay slots than entries. Only evict a finished turn.
+                old = next(t for t in self.entries.values() if t.done)
+                old.discard()
+            self.entries[self.id] = self
+
+    def discard(self):
+        with self.changed:
+            self.entries.pop(self.id, None)
+            if self.expiry:
+                self.expiry.cancel()
+            self.frames = None
+            self.done = True
+            self.changed.notify_all()
+
+    def append(self, kind, text):
+        if self.done:
+            return
+        if len(text) > self.MAX_BYTES - self.size or len(self.frames) >= self.MAX_FRAMES:
+            self.discard()  # The original live stream can still finish normally.
+            return
+        data = text.encode()
+        self.size += len(data)
+        if self.size > self.MAX_BYTES:
+            self.discard()
+            return
+        with self.changed:
+            self.frames.append(data)
+            if kind in TERMINAL or kind.startswith('siwc.'):
+                self.done = True
+                self.expiry = threading.Timer(self.TTL, self.discard)
+                self.expiry.daemon = True
+                self.expiry.start()
+            self.changed.notify_all()
+
+    @classmethod
+    def resume(cls, client, headers, body):
+        key, offset = body.get('id'), body.get('offset')
+        scope = cls.scope(headers)
+        with cls.changed:
+            ticket = cls.entries.get(key) if isinstance(key, str) else None
+            if (not ticket or scope != ticket.scope_key or type(offset) is not int
+                    or not 0 <= offset <= len(ticket.frames)):
+                ticket = None
+            else:
+                ticket.readers += 1
+        if not ticket:
+            client.send_json({'type': 'siwc.ws.unknown'})
+            return
+        try:
+            while True:
+                with cls.changed:
+                    if ticket.frames is None:
+                        break
+                    if offset < len(ticket.frames):
+                        data = ticket.frames[offset]
+                        offset += 1
+                    elif ticket.done:
+                        return
+                    else:
+                        cls.changed.wait(0.5)
+                        data = None
+                # Never block a producer or another session on a subscriber's I/O.
+                if data is not None:
+                    client.send(ws.TextMessage(data=data.decode()))
+                elif select.select([client.sock], [], [], 0)[0]:
+                    for _ in client.receive():
+                        raise ValueError('resume is read only')
+            client.send_json({'type': 'siwc.ws.unknown'})
+        except Closed as exc:
+            if exc.clean:
+                with cls.changed:
+                    ticket.cancelled = ticket.readers == 1
+            raise
+        finally:
+            with cls.changed:
+                ticket.readers -= 1
+
+
+class Downstream:
+    """The original relay remains the only owner of the upstream socket."""
+    def __init__(self, client):
+        self.client = client
+        self.ticket = None
+        self.detached = None
+
+    def send_json(self, message):
+        text = encode(message)
+        if self.ticket:
+            self.ticket.append(message['type'], text)
+        if self.detached is None:
+            try:
+                self.client.send(ws.TextMessage(data=text))
+            except OSError:
+                self.disconnect()
+
+    def disconnect(self):
+        t = self.ticket
+        if not t or t.done or t.frames is None or not t.submitted:
+            raise Closed()
+        self.detached = time.monotonic()
+
+    def receive(self):
+        try:
+            yield from self.client.receive()
+        except (OSError, Closed) as exc:
+            if isinstance(exc, Closed) and exc.clean:
+                raise  # explicit close (including Esc) cancels, unlike lost TCP
+            self.disconnect()
+
+
+def open_socket(gw, account, session):
+    base = gw.CODEX_API if account['type'] == 'codex' else gw.API_BASE
+    for attempt in (1, 2):
+        with gw.LOCK:
+            credential = identity(account)
+            if not authorized(gw, account, session, credential):
+                raise Closed()
+            auth = gw.upstream_headers(account)
+        try:
+            return connect(base, auth), credential
+        except Refused as exc:
+            gw.log.info('WS handshake refused status=%d attempt=%d', exc.status, attempt)
+            # Only renew the same account, once. A 403 is not an expired token.
+            if exc.status != 401 or attempt != 1:
+                raise
+            with gw.LOCK:
+                if not gw.ROUTES.owns(session) or session.account_id != account['id']:
+                    raise
+            if not gw.refresh_account(account, force=True, stale_token=auth['Authorization'][7:]):
+                raise
+
+
 def relay(client, gw, headers):
-    """One outstanding create at a time. A close on either side cancels the other."""
+    """One outstanding create per upstream; legacy clients never retain a stream."""
     upstream = account = session = previous = config = credential = None
+    downstream = Downstream(client)
     busy = False
-    started = time.monotonic()
-    deadline = started + 15
+    started = upload_start = time.monotonic()
+    deadline = started + min(UPLOAD_LIMIT, UPLOAD_IDLE)
+    stage = 'upload'
     try:
         while True:
-            readers = [client.sock] + ([upstream.sock] if upstream else [])
+            readers = [] if downstream.detached else [client.sock]
+            if upstream:
+                readers.append(upstream.sock)
             remaining = deadline - time.monotonic()
+            if downstream.detached:
+                t = downstream.ticket
+                if not busy or t.frames is None or t.cancelled:
+                    return
+                if not t.readers:
+                    remaining = min(remaining, downstream.detached + DETACH_GRACE - time.monotonic())
             if remaining <= 0:
+                if not busy and (stage == 'upload' or client.size):
+                    gw.log.info('WS timeout stage=upload bytes=%d', client.size)
+                    downstream.send_json({'type': 'siwc.ws.unavailable', 'reason': 'upload_timeout'})
+                elif busy:
+                    gw.log.info('WS timeout stage=%s', stage)
                 return
             if upstream and isinstance(upstream.sock, ssl.SSLSocket) and upstream.sock.pending():
                 ready = [upstream.sock]
             else:
-                ready, _, _ = select.select(readers, [], [], remaining)
-            if not ready:
-                return
+                # A resumed reader can arrive or leave while the producer is waiting.
+                wait = min(remaining, 1) if downstream.detached else remaining
+                ready, _, _ = select.select(readers, [], [], wait)
             for sock in ready:
                 if sock is client.sock:
-                    for body in client.receive():
+                    before = client.size
+                    for body in downstream.receive():
                         if busy:
                             raise ValueError('one in-flight request only')
+                        if body['type'] == 'siwc.ws.resume':
+                            if session or downstream.ticket:
+                                raise ValueError('resume requires a new connection')
+                            Recovery.resume(client, headers, body)
+                            return
+                        if body['type'] == 'siwc.ws.prepare':
+                            if downstream.ticket:
+                                if not downstream.ticket.done:
+                                    raise ValueError('already prepared')
+                                downstream.ticket.discard()
+                            downstream.ticket = Recovery(headers)
+                            stage = 'upload'
+                            upload_start = time.monotonic()
+                            deadline = min(started + MAX_AGE, upload_start + min(UPLOAD_IDLE, UPLOAD_LIMIT))
+                            client.send_json({'type': 'siwc.ws.ready', 'id': downstream.ticket.id})
+                            continue
+                        if downstream.ticket and downstream.ticket.submitted:
+                            raise ValueError('prepare each create')
+                        stage = 'validate'
                         config = validate_create(body, previous, config)
                         route = gw.session_route(body, headers)
                         if session is None:
                             session = route
                             accounts = gw.account_order(session, MODEL)
                             if not accounts:
-                                client.send_json({'type': 'error', 'code': 'siwc_ws_unavailable',
-                                                  'message': '当前通道没有可用账号，请检查账号状态或等待额度恢复。'})
-                                return
-                            if not gw.ensure_fresh(accounts[0]):
-                                client.send_json({'type': 'siwc.ws.unavailable'})
+                                downstream.send_json({'type': 'error', 'code': 'siwc_ws_unavailable',
+                                                      'message': '当前通道没有可用账号，请检查账号状态或等待额度恢复。'})
                                 return
                             account = accounts[0]
-                            with gw.LOCK:
-                                credential = identity(account)
-                                auth = gw.upstream_headers(account)
-                            base = gw.CODEX_API if account['type'] == 'codex' else gw.API_BASE
+                            stage = 'handshake'
+                            if not gw.ensure_fresh(account):
+                                downstream.send_json({'type': 'siwc.ws.unavailable'})
+                                return
                             try:
-                                upstream = connect(base, auth)
+                                upstream, credential = open_socket(gw, account, session)
                             except (OSError, Refused, Closed, ProtocolError) as exc:
-                                # A handshake failure is safe to fall back from. No create sent yet.
-                                gw.log.info('WS handshake unavailable: %s', type(exc).__name__)
                                 if isinstance(exc, Refused) and exc.status == 429:
                                     gw.set_cooldown(account, gw.limit_delay(exc.retry_after), 'WS handshake limit')
-                                    reject(client, gw, account, session, {'status_code': 429}, before_response=True)
+                                    reject(downstream, gw, account, session, {'status_code': 429}, before_response=True)
                                 elif isinstance(exc, Refused) and exc.status in (401, 403):
-                                    client.send_json(client_error({'status_code': exc.status}))
+                                    downstream.send_json({'type': 'error', 'code': 'siwc_ws_auth',
+                                        'status_code': exc.status, 'message': f'上游 WS 握手被拒绝（{exc.status}），请检查登录或权限。'})
                                 else:
-                                    client.send_json({'type': 'siwc.ws.unavailable'})
+                                    gw.log.info('WS handshake unavailable: %s', type(exc).__name__)
+                                    downstream.send_json({'type': 'siwc.ws.unavailable'})
                                 return
                         if route.key != session.key:
                             raise ValueError('changed session')
@@ -291,17 +492,27 @@ def relay(client, gw, headers):
                                 routes.track(session, account['id'], 1)
                                 busy = True
                         if not busy:
-                            client.send_json({'type': 'siwc.ws.unavailable'})
+                            downstream.send_json({'type': 'siwc.ws.unavailable'})
                             return
                         started_response = False
                         delta = 'previous_response_id' in body
+                        tier = body.get('service_tier')
                         previous = None
                         deadline = time.monotonic() + gw.UPSTREAM_TIMEOUT
-                        # After this point a transport failure is ambiguous. Never reissue the POST.
+                        # Mark BEFORE writing. Even an exception in sendall can mean execution.
+                        stage = 'submitted'
+                        if downstream.ticket:
+                            downstream.ticket.submitted = True
                         upstream.send_json(body)
                         with gw.LOCK:
                             account['requests'] = account.get('requests', 0) + 1
                         del body
+                    if not busy and client.size > before:
+                        # Only progress on a text message extends the idle deadline, never pings.
+                        tick = time.monotonic()
+                        if stage == 'idle':
+                            stage, upload_start = 'upload', tick
+                        deadline = min(upload_start + UPLOAD_LIMIT, tick + UPLOAD_IDLE, started + MAX_AGE)
                 else:
                     for event in upstream.receive():
                         kind = event['type']
@@ -325,7 +536,8 @@ def relay(client, gw, headers):
                         deadline = time.monotonic() + gw.UPSTREAM_TIMEOUT
                         if kind not in TERMINAL:
                             started_response = True
-                            client.send_json(event)
+                            stage = 'streaming'
+                            downstream.send_json(event)
                             continue
                         response = event.get('response') or {}
                         if not isinstance(response, dict) or (kind in ('response.completed', 'response.done') and
@@ -334,7 +546,7 @@ def relay(client, gw, headers):
                         if kind in ('response.done', 'response.completed'):
                             event['type'] = {'failed': 'response.failed', 'incomplete': 'response.incomplete'}.get(
                                 response.get('status'), 'response.completed')
-                        success = record(gw, account, session, event)
+                        success = record(gw, account, session, event, delta, tier)
                         if success and response.get('status') == 'completed' and isinstance(response.get('id'), str):
                             previous = response['id']
                         gw.log.info('WS responses model=%s acct=%s delta=%s terminal=%s', MODEL, account['id'], delta, kind)
@@ -345,11 +557,23 @@ def relay(client, gw, headers):
                         if not success:
                             before_response = (not started_response and kind == 'error' and not response
                                                and not event.get('response_id'))
-                            reject(client, gw, account, session, event, before_response=before_response)
+                            reject(downstream, gw, account, session, event, before_response=before_response)
                             return
-                        client.send_json(event)
+                        stage = 'idle'
+                        downstream.send_json(event)
+    except (OverflowError, ValueError, ProtocolError):
+        if stage == 'upload':
+            stage = 'invalid'  # malformed/oversized input is not a transient upload failure
+        raise
     finally:
-        if busy:  # Disconnect, timeout, failed send or invalid event before a terminal frame.
+        ticket = downstream.ticket
+        if ticket and not ticket.done:
+            # An incomplete upload can no longer be submitted once its owner exits.
+            safe = not ticket.submitted and stage == 'upload'
+            kind = 'siwc.ws.unavailable' if safe else 'siwc.ws.unknown'
+            ticket.append(kind, encode({'type': kind}))
+        if busy:
+            gw.log.info('WS interrupted stage=%s', stage)
             with gw.LOCK:
                 routes.track(session, account['id'], -1)
         if upstream:

@@ -2,6 +2,7 @@
 """Read local SIWC capabilities, or explicitly send one bounded Responses probe."""
 import argparse
 import base64
+from datetime import datetime
 import http.client
 import io
 import json
@@ -14,7 +15,7 @@ import zlib
 
 MODEL = "gpt-6.3-astra"
 ROUTES = ("codex", "siwc")
-FEATURES = ("baseline", "fast", "persistent", "verbosity", "strict", "audio", "image")
+FEATURES = ("baseline", "fast", "persistent", "clock", "client-clock", "verbosity", "strict", "audio", "image")
 MAX_BYTES = 1024 * 1024
 
 
@@ -144,10 +145,18 @@ def live_payload(route, feature):
     if feature == "fast":
         # Both subscription routes advertise "priority"; acceptance is not a speed guarantee.
         body["service_tier"] = "priority"
-    elif feature == "persistent":
-        # Public beta shape only, not a claim about a private Codex protocol.
-        body["reasoning"] = {"experimental": {"persistent": {"deadline": "24h"}}}
-        body["tools"] = [{"type": "clock"}]
+    elif feature in ("persistent", "clock", "client-clock"):
+        body["include"] = ["reasoning.encrypted_content"]
+        if feature == "client-clock":
+            # One turn only: observe the call, do not run or answer it.
+            body["reasoning"] = {"effort": "disabled", "summary": "auto"}
+            body["input"] = "Call curr_time exactly once. Do not wait."
+            body["tools"] = [{"type": "function", "name": "curr_time", "description": "Read UTC time.",
+                              "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}]
+        else:
+            body["tools"] = [{"type": "clock"}]
+            if feature == "persistent":
+                body["reasoning"] = {"experimental": {"persistent": {"deadline": "24h"}}}
     elif feature == "verbosity":
         body["text"] = {"verbosity": "low"}
     elif feature == "strict":
@@ -164,6 +173,19 @@ def live_payload(route, feature):
     return body
 
 
+def valid_deadline(value):
+    if type(value) in (int, float):
+        return 0 < value < float("inf")
+    if not isinstance(value, str) or "T" not in value:
+        return False
+    if value.endswith("Z"):  # Python 3.10 needs an explicit offset.
+        value = value[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(value).tzinfo is not None
+    except ValueError:
+        return False
+
+
 def classify(obj, feature):
     # A 2xx or an echoed option does not demonstrate that an upstream honored it.
     if (obj.get("status") != "completed" or obj.get("error") is not None
@@ -173,10 +195,16 @@ def classify(obj, feature):
         # The public Responses contract emits an output item, not a top-level echo.
         deadlines = [item.get("deadline") for item in obj["output"]
                      if isinstance(item, dict) and item.get("type") == "reasoning_deadline"]
-        if any((type(d) in (int, float) and 0 < d < float("inf"))
-               or (isinstance(d, str) and d.strip()) for d in deadlines):
+        if any(valid_deadline(d) for d in deadlines):
             return "verified", "reasoning_deadline_present"
         return "accepted", "no_reasoning_deadline"
+    if feature == "client-clock":
+        reasoning = obj.get("reasoning")
+        calls = [v for v in obj["output"] if isinstance(v, dict) and v.get("type") == "function_call"]
+        if (isinstance(reasoning, dict) and reasoning.get("effort") == "disabled" and len(calls) == 1
+                and calls[0].get("name") == "curr_time" and calls[0].get("call_id")):
+            return "accepted", "client_clock_call_and_effort_echo"
+        return "accepted", "completed_only"
     if feature in ("baseline", "strict"):
         parts = [part for item in obj["output"] if isinstance(item, dict) and item.get("type") == "message"
                  and isinstance(item.get("content"), list) for part in item["content"]]

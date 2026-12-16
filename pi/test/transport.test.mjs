@@ -10,7 +10,7 @@ const output={type:'message',role:'assistant',id:'msg_1',phase:'final_answer',st
 const done={type:'response.completed',response:{id:'resp_1',status:'completed',output:[output],usage:{input_tokens:2000,input_tokens_details:{cached_tokens:1920}}}};
 const follow={...base,input:[msg,output,{role:'user',content:'next'}]};
 
-function fixture() {
+function fixture(settings) {
     const calls=[], fallback=[], labels=[], connections=[];
     class Mock {
         constructor(endpoint,options) {
@@ -21,7 +21,7 @@ function fixture() {
         emit(data){this.onmessage?.({data:JSON.stringify(data)});}
         close(){this.readyState=3;this.onclose?.();}
     }
-    const tr=new Transport(x=>labels.push(x),Mock);
+    const tr=new Transport(x=>labels.push(x),Mock,settings);
     const request=(body,extra={},signal)=>tr.send(url,{method:'POST',body:JSON.stringify(body),headers:{authorization:'Bearer test','session-id':'session',...extra}},
         async(u,init)=>{fallback.push(JSON.parse(init.body));return new Response('http');},url,signal);
     return {tr,request,calls,connections,fallback,labels};
@@ -128,6 +128,118 @@ test('no retry on disconnect after submission, partial generation, or unclassifi
         if(stage==='rejected') assert.match(await res.text(),/siwc_ws_busy/);
         assert.equal(f.calls.length,1);assert.deepEqual(f.fallback,[]);f.tr.dispose();
     }
+});
+
+const ready={type:'siwc.ws.ready',id:'a'.repeat(48)};
+
+test('WS Only refuses unsupported bodies, scopes and concurrent calls without touching fetch',async()=>{
+    const f=fixture({only:true});
+    const pending=f.request(base);await Promise.resolve();
+    assert.equal((await f.request(base)).status,400);
+    f.connections[0].emit(done);await (await pending).text();
+    for(const response of [await f.request({...base,store:true}),await f.request(base,{'session-id':''}),
+                            await f.request(base,{'x-siwc-upstream':'other'})]) {
+        assert.equal(response.status,400);assert.match(await response.text(),/siwc_ws_only/);
+    }
+    f.tr.dispose();assert.equal((await f.request(base)).status,400);
+    assert.equal(f.calls.length,1);assert.deepEqual(f.fallback,[]);
+});
+
+test('WS Only reconnects at 2/4/8 s before submission, exhausts cleanly and stays armed',async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    const f=fixture({only:true});const p=f.request(base);
+    for(const delay of [2000,4000,8000]) {
+        const count=f.connections.length;
+        f.connections.at(-1).close();t.mock.timers.tick(delay-1);
+        assert.equal(f.connections.length,count);t.mock.timers.tick(1);
+    }
+    f.connections.at(-1).close();assert.match(await (await p).text(),/siwc_ws_only/);
+    assert.equal(f.connections.length,4);assert.equal(f.calls.length,0);
+    assert.equal(f.tr.stats.reconnect,3);assert(!f.tr.disabled);
+    const next=f.request(base);await Promise.resolve();f.connections.at(-1).emit(done);
+    await (await next).text();assert.equal(f.calls.length,1);assert.deepEqual(f.fallback,[]);f.tr.dispose();
+});
+
+test('WS Only retries a definitively rejected delta as full input, without an HTTP hop',async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    for(const error of [{type:'error',code:'previous_response_not_found'},{type:'siwc.ws.unavailable'}]) {
+        const f=fixture({only:true});let p=f.request(base);await Promise.resolve();const ws=f.connections[0];
+        ws.emit(done);await (await p).text();p=f.request(follow);ws.emit(error);
+        t.mock.timers.tick(2000);await Promise.resolve();
+        assert.equal(f.calls[1].previous_response_id,'resp_1');assert(!f.calls[2].previous_response_id);
+        assert.deepEqual(f.calls[2].input,follow.input);f.connections[1].emit(done);await (await p).text();
+        assert.deepEqual(f.fallback,[]);f.tr.dispose();
+    }
+});
+
+test('WS Only uses a read-only subscription after submission, preserving stream offsets across reconnects',async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    const f=fixture({only:true,resume:true});const p=f.request(base);await Promise.resolve();
+    const ws=f.connections[0];assert.deepEqual(f.calls,[{type:'siwc.ws.prepare'}]);ws.emit(ready);
+    ws.emit({type:'response.created',response:{id:'r'}});const response=await p;ws.close();
+    for(const [i,delay] of [2000,4000].entries()) {
+        t.mock.timers.tick(delay);await Promise.resolve();
+        assert.deepEqual(f.calls.at(-1),{type:'siwc.ws.resume',id:ready.id,offset:i+1});
+        const current=f.connections.at(-1);
+        if (i===0) {current.emit({type:'response.output_text.delta',delta:'abc'});current.close();}
+        else current.emit(done);
+    }
+    const data=await response.text();
+    assert.equal(data.match(/data: /g).length,3);assert.match(data,/abc/);
+    assert.equal(f.tr.stats.resumes,1);assert.equal(f.tr.socket,undefined);
+    assert.equal(f.calls.filter(c=>c.type==='response.create').length,1);assert.deepEqual(f.fallback,[]);
+});
+
+test('WS Only permits a new create only after recovery proves an incomplete upload',async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    const f=fixture({only:true,resume:true});const p=f.request(base);await Promise.resolve();
+    f.connections[0].emit(ready);f.connections[0].close();t.mock.timers.tick(2000);await Promise.resolve();
+    f.connections[1].emit({type:'siwc.ws.unavailable'});t.mock.timers.tick(4000);await Promise.resolve();
+    f.connections[2].emit({...ready,id:'b'.repeat(48)});f.connections[2].emit(done);await (await p).text();
+    assert.deepEqual(f.calls.map(v=>v.type),['siwc.ws.prepare','response.create','siwc.ws.resume','siwc.ws.prepare','response.create']);
+    assert.deepEqual(f.calls[1],f.calls[4]);assert.deepEqual(f.fallback,[]);f.tr.dispose();
+});
+
+test('WS Only stops on unknown status, old gateway disconnect, permission denial, or account-bound input',async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    for(const reason of ['unknown','legacy','auth','rejected','bound']) {
+        const f=fixture({only:true,resume:reason==='unknown'});
+        const p=f.request(reason==='bound'?{...base,tools:[{type:'file_search'}]}:base);await Promise.resolve();
+        const ws=f.connections[0];
+        if (reason==='unknown') {
+            ws.emit(ready);ws.close();t.mock.timers.tick(2000);await Promise.resolve();
+            f.connections[1].emit({type:'siwc.ws.unknown'});
+        } else if (reason==='legacy') ws.close();
+        else if (reason==='bound') ws.emit({type:'siwc.ws.unavailable'});
+        else ws.emit({type:'error',code:'siwc_ws_'+reason});
+        assert.match(await (await p).text(),/siwc_ws_(interrupted|auth|rejected|bound)/);
+        t.mock.timers.tick(60000);assert.equal(f.calls.filter(c=>c.type==='response.create').length,1);
+        assert.deepEqual(f.fallback,[]);assert(!f.tr.disabled);f.tr.dispose();
+    }
+});
+
+test('WS Only never restarts a partial stream when its recovery record is missing',async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    const f=fixture({only:true,resume:true});const p=f.request(base);await Promise.resolve();
+    f.connections[0].emit(ready);f.connections[0].emit({type:'response.created',response:{id:'r'}});
+    const res=await p;f.connections[0].close();t.mock.timers.tick(2000);await Promise.resolve();
+    f.connections[1].emit({type:'siwc.ws.unknown'});await assert.rejects(res.text(),/not replayed/);
+    assert.equal(f.calls.filter(c=>c.type==='response.create').length,1);assert.deepEqual(f.fallback,[]);
+});
+
+test('WS Only opens a fresh full WS before the gateway connection age limit',async()=>{
+    const f=fixture({only:true});let p=f.request(base);await Promise.resolve();
+    f.connections[0].emit(done);await (await p).text();f.tr.opened-=39*60_000;
+    p=f.request(follow);await Promise.resolve();assert.equal(f.connections.length,2);
+    assert.equal(f.calls[1].previous_response_id,undefined);assert.deepEqual(f.calls[1].input,follow.input);
+    f.connections[1].emit(done);await (await p).text();assert.deepEqual(f.fallback,[]);f.tr.dispose();
+});
+
+test('WS Only cancellation interrupts backoff without starting another request',async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});const f=fixture({only:true});const ac=new AbortController();
+    const p=f.request(base,{},ac.signal);await Promise.resolve();f.connections[0].emit({type:'siwc.ws.unavailable'});
+    ac.abort();await assert.rejects(p,{name:'AbortError'});t.mock.timers.tick(60000);
+    assert.equal(f.connections.length,1);assert(!f.tr.busy);assert.deepEqual(f.fallback,[]);
 });
 
 test('cancel closes only the current socket; unreachable upgrade falls back before sending',async()=>{

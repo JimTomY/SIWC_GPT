@@ -4,6 +4,7 @@ import http.client
 import json
 import socket
 import threading
+import time
 import unittest
 from http.server import ThreadingHTTPServer
 from unittest.mock import Mock, patch
@@ -93,15 +94,19 @@ class Provider:
                 if self.break_after_send:
                     return
                 peer.send(ws.Ping(payload=b'ok'))
-                frames = self.events.get(n, ())
-                for event in frames:
+                last = None
+                for event in self.events.get(n, ()):
                     peer.send_json(event)
-                if frames and frames[-1]['type'] in transport.TERMINAL:
+                    last = event['type']
+                if last in transport.TERMINAL:
                     # Drain the pong and wait for gateway close, not a TCP reset.
                     continue
                 rid = 'resp_' + str(n)
                 peer.send_json({'type': 'response.created', 'response': {'id': rid, 'status': 'in_progress'}})
-                if n == 1:
+                if n == 1 and any(t.get('name') == 'curr_time' for t in data.get('tools', [])):
+                    item = {'type': 'function_call', 'name': 'curr_time', 'call_id': 'call_time', 'id': 'fc_time',
+                            'arguments': '{}', 'status': 'completed'}
+                elif n == 1:
                     item = {'type': 'function_call', 'name': 'read', 'call_id': 'call_1', 'id': 'fc_1',
                             'arguments': '{"path":"note.txt"}', 'status': 'completed'}
                 else:
@@ -110,7 +115,8 @@ class Provider:
                 for kind in ('added', 'done'):
                     peer.send_json({'type': 'response.output_item.' + kind, 'output_index': 0, 'item': item})
                 peer.send_json({'type': 'response.completed', 'response': {'id': rid, 'status': 'completed',
-                                'output': [item], 'usage': {'input_tokens': 1200, 'output_tokens': 3,
+                                'reasoning': data.get('reasoning'), 'output': [item],
+                                'usage': {'input_tokens': 1200, 'output_tokens': 3,
                                 'input_tokens_details': {'cached_tokens': 1024}, 'total_tokens': 1203}}})
         except (transport.Closed, OSError):
             pass
@@ -342,6 +348,146 @@ class WebSocketTests(unittest.TestCase):
             self.assertFalse(message['retryable'])
             self.assertFalse(self.mock.requests)
 
+    def test_handshake_401_renews_once_on_same_account_without_resubmitting(self):
+        a = self.accounts[0]
+        def renew(account, **kwargs):
+            account['tokens']['access_token'] = 'renewed'
+            return True
+        def handshake_once(base, auth):
+            if auth['Authorization'] == 'Bearer fake':
+                raise transport.Refused(401)
+            return self.mock.connect(base, auth)
+        with patch.object(gw, 'refresh_account', side_effect=renew) as refresh, \
+                patch.object(transport, 'connect', side_effect=handshake_once) as connect:
+            self.assertEqual(self.roundtrip(self.client(), body())['type'], 'response.completed')
+            refresh.assert_called_once_with(a, force=True, stale_token='fake')
+            self.assertEqual(connect.call_count, 2)
+        self.assertEqual(len(self.mock.requests), 1)
+        self.assertEqual(self.mock.connections[0][1]['Authorization'], 'Bearer renewed')
+
+    def test_denied_handshake_never_submits_or_retries_403(self):
+        self.add_alternative()
+        for status, renewed, attempts in ((403, False, 1), (401, False, 1), (401, True, 2)):
+            with patch.object(gw, 'refresh_account', return_value=renewed) as refresh, \
+                    patch.object(transport, 'connect', side_effect=transport.Refused(status)) as connect:
+                err = self.roundtrip(self.client(), body())
+                self.assertEqual(err['code'], 'siwc_ws_auth')
+                self.assertEqual(err['status_code'], status)
+                self.assertEqual(refresh.call_count, int(status == 401))
+                self.assertEqual(connect.call_count, attempts)
+                self.assertFalse(self.mock.requests)
+
+    def prepare(self, client):
+        client.send_json({'type': 'siwc.ws.prepare'})
+        ready = next(messages(client))
+        self.assertEqual(ready['type'], 'siwc.ws.ready')
+        return ready['id']
+
+    def resume(self, key, offset=0, route='codex'):
+        client = self.client(route)
+        client.send_json({'type': 'siwc.ws.resume', 'id': key, 'offset': offset})
+        return messages(client)
+
+    def test_upload_progress_idle_and_absolute_deadline(self):
+        raw = transport.encode(body())
+        with patch.multiple(transport, UPLOAD_IDLE=0.4, UPLOAD_LIMIT=2):
+            c = self.client()
+            for i in range(3):
+                c.send(ws.TextMessage(data=raw[i:i+1], message_finished=False))
+                time.sleep(0.16)
+            c.send(ws.TextMessage(data=raw[3:]))
+            self.assertEqual(next(messages(c))['type'], 'response.created')
+        for idle, limit in ((0.12, 5), (5, 0.12)):
+            with patch.multiple(transport, UPLOAD_IDLE=idle, UPLOAD_LIMIT=limit):
+                c = self.client()
+                key = self.prepare(c)
+                c.send(ws.TextMessage(data=raw[:10], message_finished=False))
+                self.assertEqual(next(messages(c))['reason'], 'upload_timeout')
+                self.assertEqual(next(self.resume(key))['type'], 'siwc.ws.unavailable')
+        self.assertEqual(len(self.mock.requests), 1)
+
+    def test_lost_partial_upload_is_safe_only_after_owner_stops(self):
+        c = self.client()
+        key = self.prepare(c)
+        c.send(ws.TextMessage(data='{', message_finished=False))
+        c.sock.close()
+        self.assertEqual(next(self.resume(key))['type'], 'siwc.ws.unavailable')
+        self.assertFalse(self.mock.connections)
+
+    def test_recovery_replays_only_missing_frames_and_never_counts_twice(self):
+        c = self.client()
+        key = self.prepare(c)
+        self.roundtrip(c, body())
+        for id_, offset, route in [(key, 0, 'siwc'), (key, -1, 'codex'), (key, 100, 'codex'), ('bad', 0, 'codex')]:
+            self.assertEqual(next(self.resume(id_, offset, route))['type'], 'siwc.ws.unknown')
+        replay = self.resume(key, 2)
+        self.assertEqual(next(replay)['type'], 'response.output_item.done')
+        self.assertEqual(next(replay)['type'], 'response.completed')
+        self.assertEqual(self.accounts[0]['successes'], 1)
+        self.assertEqual(len(self.mock.requests), 1)
+        self.assertNotIn('siwc', transport.encode(self.mock.requests[0]))
+        self.prepare(c)  # acknowledges the old response, which can no longer be retrieved
+        self.assertEqual(next(self.resume(key))['type'], 'siwc.ws.unknown')
+
+    def test_recovery_expires_and_is_scoped_to_authenticated_session(self):
+        c = self.client()
+        with patch.object(transport.Recovery, 'TTL', 0.15):
+            key = self.prepare(c)
+            self.roundtrip(c, body())
+        for sid, auth in (('other', 'Bearer test'), ('x', 'Bearer other')):
+            sub = Mock()
+            transport.Recovery.resume(sub, {'session-id': sid, 'Authorization': auth,
+                                            'X-SIWC-Upstream': 'codex'}, {'id': key, 'offset': 0})
+            sub.send_json.assert_called_once_with({'type': 'siwc.ws.unknown'})
+            sub.send.assert_not_called()
+        with transport.Recovery.changed:
+            self.assertTrue(transport.Recovery.changed.wait_for(lambda: key not in transport.Recovery.entries, 2))
+        self.assertEqual(next(self.resume(key))['type'], 'siwc.ws.unknown')
+        self.assertEqual(len(self.mock.requests), 1)
+
+    def test_late_lost_reference_is_not_a_replay_signal(self):
+        self.mock.events[1] = [{'type': 'response.failed', 'response': {'id': 'r', 'status': 'failed',
+                                'error': {'code': 'previous_response_not_found'}}}]
+        self.assertEqual(self.roundtrip(self.client(), body())['code'], 'siwc_ws_rejected')
+
+    def test_inflight_recovery_survives_client_tcp_loss(self):
+        ready, release = threading.Event(), threading.Event()
+        def hold():
+            yield {'type': 'response.created', 'response': {'id': 'r'}}
+            ready.set()
+            release.wait(4)
+            yield {'type': 'response.completed', 'response': {'id': 'r', 'status': 'completed'}}
+        self.mock.events[1] = hold()
+        c = self.client()
+        key = self.prepare(c)
+        c.send_json(body())
+        self.assertTrue(ready.wait(2))
+        self.assertEqual(next(messages(c))['type'], 'response.created')
+        c.sock.close()
+        stream = self.resume(key, 1)
+        release.set()
+        self.assertEqual(next(stream)['type'], 'response.completed')
+        self.assertEqual(len(self.mock.requests), 1)
+        self.assertFalse(gw.ROUTES.in_flight)
+
+    def test_recovery_unknown_after_submission_or_buffer_limit(self):
+        c = self.client()
+        key = self.prepare(c)
+        self.mock.break_after_send = True
+        c.send_json(body())
+        with self.assertRaises(transport.Closed):
+            next(messages(c))
+        self.assertEqual(next(self.resume(key))['type'], 'siwc.ws.unknown')
+        self.mock.break_after_send = False
+        c = self.client()
+        with patch.object(transport.Recovery, 'MAX_BYTES', 8):
+            key = self.prepare(c)
+            self.assertEqual(self.roundtrip(c, body())['type'], 'response.completed')
+        self.assertEqual(next(self.resume(key))['type'], 'siwc.ws.unknown')
+        self.prepare(c)
+        self.assertEqual(self.roundtrip(c, body())['type'], 'response.completed')
+        self.assertEqual(len(self.mock.requests), 3)
+
     def test_failure_boundary(self):
         self.mock.refuse = True
         c = self.client()
@@ -363,10 +509,27 @@ if __name__ == '__main__':
     import os
     import subprocess
     with fixture() as (port, mock, _):
+        # Request 6: /astra-compact now with automatic compaction off. Report the
+        # pre-compaction token count so Pi's threshold check runs before request 7.
+        window = {'type': 'compaction', 'id': 'cmp_ws', 'encrypted_content': 'fixture'}
+        ack = {'type': 'message', 'id': 'msg_6', 'role': 'assistant', 'status': 'completed',
+               'content': [{'type': 'output_text', 'text': 'OK', 'annotations': []}]}
+        mock.events[6] = [
+            {'type': 'response.created', 'response': {'id': 'resp_6', 'status': 'in_progress'}},
+            {'type': 'response.output_item.done', 'output_index': 0, 'item': window},
+            {'type': 'response.output_item.done', 'output_index': 1, 'item': ack},
+            {'type': 'response.completed', 'response': {'id': 'resp_6', 'status': 'completed',
+                'output': [window, ack], 'usage': {'input_tokens': 860000, 'output_tokens': 3, 'total_tokens': 860003}}},
+        ]
         subprocess.run(['node', 'pi/test/rpc-smoke.mjs'], check=True, timeout=35,
                        env={**os.environ, 'SIWC_WS_TEST_PORT': str(port)})
         print('upstream wire (bytes, delta)', mock.wire, 'connections', len(mock.connections))
-        assert [w[1] for w in mock.wire] == [False, True, True, False, False]
+        assert [w[1] for w in mock.wire] == [False, True, True, False, False, False, False]
+        manual, after = mock.requests[5:]
+        assert manual['context_management'] == [{'type': 'compaction', 'compact_threshold': 2048}]
+        assert not manual['tools'] and manual['max_output_tokens'] == 256
+        assert 'context_management' not in after and window in after['input']
+        assert 'synthetic prefix' not in str(after['input'])
         assert all(req.get('service_tier') == 'priority' for req in mock.requests)
         assert len(mock.connections) == 2 and not mock.errors
         assert mock.connections[0][0] == gw.CODEX_API and mock.connections[1][0] == gw.API_BASE
@@ -375,6 +538,38 @@ if __name__ == '__main__':
         assert mock.requests[1]['previous_response_id'] == 'resp_1'
         assert mock.requests[2]['previous_response_id'] == 'resp_2'
         assert mock.requests[3]['text']['verbosity'] == 'high'
+
+    with fixture(codex_count=2) as (port, mock, _):
+        mock.events[2] = [{'type': 'error', 'status_code': 429, 'error': {'type': 'usage_limit_reached'}}]
+        subprocess.run(['node', 'pi/test/rpc-smoke.mjs'], check=True, timeout=35,
+                       env={**os.environ, 'SIWC_WS_TEST_PORT': str(port), 'SIWC_WS_TEST_CLIENT': '1'})
+        assert not mock.errors and len(mock.requests) == 4
+        first, second, retry, after = mock.requests
+        assert all(v['reasoning']['effort'] == 'disabled' and 'service_tier' not in v for v in (first, second, retry))
+        assert 'previous_response_id' not in retry and retry['input'][:len(first['input'])] == first['input']
+        assert retry['input'][-1] == second['input'][0]
+        assert second['previous_response_id'] == 'resp_1' and len(second['input']) == 1
+        result = second['input'][0]
+        assert result['type'] == 'function_call_output' and result['call_id'] == 'call_time'
+        assert 'seconds remaining' in str(result['output'])
+        assert 'previous_response_id' not in after and after['reasoning']['effort'] == 'max'
+        assert after['service_tier'] == 'priority' and not any(t.get('name') == 'curr_time' for t in after['tools'])
+
+    with fixture() as (port, mock, _):
+        # Cut the first reply after response.created. Resume and finish the read
+        # call once; later lose a delta reference and recover via a full WS create.
+        deliver = transport.Downstream.send_json
+        def lose_tcp(self, event):
+            deliver(self, event)
+            if event['type'] == 'response.created' and len(mock.requests) == 1:
+                self.client.sock.shutdown(socket.SHUT_RDWR)
+        mock.events[3] = [{'type': 'error', 'code': 'previous_response_not_found'}]
+        with patch.object(transport.Downstream, 'send_json', lose_tcp):
+            subprocess.run(['node', 'pi/test/rpc-smoke.mjs'], check=True, timeout=35,
+                           env={**os.environ, 'SIWC_WS_TEST_PORT': str(port), 'SIWC_WS_TEST_ONLY': '1'})
+        assert not mock.errors and [delta for _, delta in mock.wire] == [False, False, True, False, True]
+        assert mock.requests[1]['input'][-1]['type'] == 'function_call_output'
+        assert mock.requests[3]['input'][-1] == mock.requests[2]['input'][-1]
 
     with fixture(codex_count=8) as (port, mock, accounts):
         # A tool result delta is rejected three times; only Pi may retry. Then

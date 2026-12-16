@@ -63,6 +63,20 @@ class NativeGatewayTests(unittest.TestCase):
         self.assertEqual(code, status, obj)
         return obj
 
+    def test_stateless_computer_actions_and_screenshot_survive_both_routes(self):
+        call = dict(type='computer_call', id='cu_test', call_id='call_test', status='completed',
+                    actions=[dict(type='screenshot')])
+        shot = dict(type='computer_call_output', call_id='call_test',
+                    output=dict(type='computer_screenshot', detail='original', image_url='data:image/png;base64,AA=='))
+        result = dict(id='resp_test', status='completed', output=[call])
+        wire = ('data: ' + json.dumps(dict(type='response.completed', response=result)) + '\n\n').encode()
+        self.send.side_effect = lambda *a, **kw: response(wire)
+        for kind in ('codex', 'siwc'):
+            body = dict(model=MODEL, input=[call, shot], tools=[dict(type='computer')], store=False, stream=False)
+            self.assertEqual(self.request(RESPONSES, body, kind, single=True), result)
+            self.assertEqual(json.loads(self.send.call_args.args[0].data), dict(body, stream=True))
+        self.assertEqual(self.send.call_count, 2)
+
     def test_catalog_version_is_independent_of_user_agent(self):
         for version, expected in [('', '0.177.4'), ('1.2.3', '1.2.3'), ('1.2.3&key=test', None), ('1x2x3', None)]:
             result = subprocess.run([sys.executable, '-B', '-c', 'import siwc_gateway as g; print(g.CODEX_CATALOG_VERSION)'],
@@ -112,7 +126,8 @@ class NativeGatewayTests(unittest.TestCase):
         caps = self.request('/v1/capabilities')
         self.assertEqual((caps['object'], caps['version'], caps['model']), ('siwc.capabilities', 1, MODEL))
         self.assertEqual(caps['features'], {'route_selection': True, 'compact': True, 'single_attempt': True,
-                                           'websocket_delta': gw.WS is not None})
+                                           'websocket_delta': gw.WS is not None,
+                                           'websocket_resume': hasattr(gw.WS, 'Recovery')})
         self.assertEqual(caps['routes']['codex'], {'listed': False, 'metadata': {}, 'source': 'siwc_fallback'})
         self.assertTrue(caps['routes']['siwc']['listed'])
         self.siwc['status'] = 'disabled'
@@ -227,6 +242,12 @@ class NativeGatewayTests(unittest.TestCase):
             self.assertEqual(json.loads(req.data), body)
             self.assertNotIn('opaque', json.dumps(gw.STATE))
         self.assertEqual(len(gw.ROUTES.bindings), 2)
+        usage = self.request('/admin/status')['usage_total']
+        self.assertEqual(usage['overall']['total']['total_tokens'], 20)
+        self.assertEqual(usage['overall']['total']['partial_reports'], 2)
+        self.assertEqual(usage['channels']['siwc:compact']['input_tokens'], 10)
+        self.assertEqual(usage['channels']['codex:compact']['unreported_input_tokens'], 10)
+        self.assertNotIn('opaque', json.dumps(usage))
 
     def test_compact_errors_no_replay_or_opaque_leak(self):
         broken = response(b'')
