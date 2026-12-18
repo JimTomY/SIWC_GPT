@@ -1439,6 +1439,12 @@ def open_upstream(payload, session=None, *, compact=False):
                 break
             tried += 1
             headers = upstream_headers(a)
+            # Astra on SIWC needs a matching session header, not just the body key.
+            # Only promote canonical Pi UUIDs from JSON into HTTP headers.
+            if not compact and a["type"] == "siwc" and payload.get("model") == "gpt-6.3-astra":
+                key = payload.get("prompt_cache_key")
+                if isinstance(key, str) and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", key):
+                    headers["session_id"] = key
             headers.update({"Content-Type": "application/json",
                             "Accept": "application/json" if compact else "text/event-stream"})
             base = CODEX_API if a["type"] == "codex" else API_BASE

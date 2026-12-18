@@ -130,6 +130,23 @@ class GatewayTests(unittest.TestCase):
             with self.assertRaisesRegex(gw.ApiError, 'missing chatgpt_account_id'):
                 gw.import_account({'type': 'codex', 'access_token': 'at', 'refresh_token': 'rt'})
 
+    def test_siwc_astra_session_header(self):
+        gw.new_account(tokens(), 'oaiapp_test')
+        model = 'gpt-6.3-astra'
+        key = '01234567-89ab-7def-8123-456789abcdef'
+        done = {'type': 'response.completed', 'response': {'status': 'completed', 'output': []}}
+        with patch.object(gw, 'upstream_open', side_effect=lambda *a, **kw: sse_response(done)) as send:
+            for m, value, expected in [(model, key, key), ('other', key, None), (model, None, None),
+                                       (model, key + '\r\nX-Bad: 1', None), (model, 42, None)]:
+                with self.subTest(model=m, key=value):
+                    body = {'model': m, 'messages': [{'role': 'user', 'content': 'test'}], 'stream': True}
+                    if value is not None:
+                        body['prompt_cache_key'] = value
+                    gw.Handler.handle_chat(CaptureHandler(), body)
+                    req = send.call_args.args[0]
+                    self.assertEqual(req.get_header('Session_id'), expected)
+                    self.assertEqual(json.loads(req.data).get('prompt_cache_key'), value)
+
     def test_codex_headers_carry_stable_session_id_for_prompt_cache(self):
         codex = gw.new_account(tokens('cache-acct'), 'codex-client', None, account_type='codex')
         siwc = gw.new_account(tokens('siwc-acct'), 'oaiapp_x', None, account_type='siwc')
