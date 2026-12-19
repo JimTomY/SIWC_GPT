@@ -7,6 +7,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 import secrets
 import select
 import socket
@@ -104,13 +105,50 @@ class Socket:
             self.sock.close()
 
 
+
+def _proxy_tunnel(proxy_url, host, port, timeout):
+    """TCP tunnel via HTTP CONNECT. Upstream address and TLS verification stay unchanged."""
+    p = urlsplit(proxy_url)
+    if p.scheme not in ('http', 'https') or not p.hostname:
+        raise ValueError('invalid proxy')
+    raw = socket.create_connection((p.hostname, p.port or (443 if p.scheme == 'https' else 80)), timeout=timeout)
+    try:
+        if p.scheme == 'https':
+            raw = ssl.create_default_context().wrap_socket(raw, server_hostname=p.hostname)
+        target = ('%s:%d' % (host, port)).encode('ascii')
+        req = b'CONNECT ' + target + b' HTTP/1.1\r\nHost: ' + target + b'\r\n'
+        if p.username:
+            cred = (p.username + ':' + (p.password or '')).encode()
+            req += b'Proxy-Authorization: Basic ' + base64.b64encode(cred) + b'\r\n'
+        req += b'\r\n'
+        raw.sendall(req)
+        buf = b''
+        while b'\r\n\r\n' not in buf:
+            chunk = raw.recv(4096)
+            if not chunk:
+                raise OSError('proxy closed during CONNECT')
+            buf += chunk
+            if len(buf) > 65536:
+                raise OSError('proxy response too large')
+        line = buf.split(b'\r\n', 1)[0]
+        if b' 200 ' not in line and not line.endswith(b' 200'):
+            raise OSError('proxy CONNECT failed: ' + line.decode('latin1', 'replace'))
+        return raw
+    except BaseException:
+        raw.close()
+        raise
+
 def connect(base, headers, timeout=8):
     """Only called with server-owned API bases and a fresh allowlist of auth headers."""
     url = urlsplit(base.rstrip('/') + '/responses')
     if url.scheme != 'https' or not url.hostname or url.username or url.password or url.query or url.fragment:
         raise ValueError('invalid upstream')
     context = ssl.create_default_context()
-    raw = socket.create_connection((url.hostname, url.port or 443), timeout=timeout)
+    proxy = os.environ.get('HTTPS_PROXY') or os.environ.get('https_proxy')
+    if proxy:
+        raw = _proxy_tunnel(proxy, url.hostname, url.port or 443, timeout)
+    else:
+        raw = socket.create_connection((url.hostname, url.port or 443), timeout=timeout)
     try:
         sock = context.wrap_socket(raw, server_hostname=url.hostname)
     except BaseException:
