@@ -1443,8 +1443,17 @@ def open_upstream(payload, session=None, *, compact=False):
             # Only promote canonical Pi UUIDs from JSON into HTTP headers.
             if not compact and a["type"] == "siwc" and payload.get("model") == "gpt-6.3-astra":
                 key = payload.get("prompt_cache_key")
-                if isinstance(key, str) and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", key):
-                    headers["session_id"] = key
+                if isinstance(key, str) and key.strip() and not re.search(r"[\x00-\x1f\x7f]", key):
+                    # Pi sends a canonical UUID; keep it as-is for compatibility.
+                    # Other clients (e.g. WorkBuddy) send arbitrary printable strings.
+                    # Derive a deterministic UUID so a stable key can drive upstream
+                    # caching, without leaking the raw string. Control chars are
+                    # rejected outright to preserve header-injection defence.
+                    if re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", key):
+                        headers["session_id"] = key
+                    else:
+                        headers["session_id"] = str(uuid.uuid5(
+                            uuid.NAMESPACE_URL, "siwc-gateway:pck:" + key))
             headers.update({"Content-Type": "application/json",
                             "Accept": "application/json" if compact else "text/event-stream"})
             base = CODEX_API if a["type"] == "codex" else API_BASE
@@ -1858,173 +1867,230 @@ ADMIN_HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SIWC 网关管理</title>
+<title>Breezy 账号管理器</title>
 <style>
-:root{color-scheme:dark;--bg:#0b1220;--surface:#131e30;--line:#283952;--ink:#e4edf9;--muted:#a0b1c8;--blue:#80bcff;--green:#80e4ae;--red:#ffabab}
+:root{color-scheme:dark;--bg:#0f1115;--surface:#171a21;--surface2:#1d212b;--line:#2a2f3b;--ink:#e8ebf2;--muted:#8b93a5;--blue:#5b8def;--blue2:#7aa2ff;--green:#4fd18b;--amber:#f0b64b;--red:#ef6b73;--row:#1b202b}
 *{box-sizing:border-box}
-body{font:14px/1.55 system-ui,"Microsoft YaHei",sans-serif;background:var(--bg);color:var(--ink);margin:0 auto;padding:clamp(14px,3vw,34px);max-width:1220px}
-h1,h2,h3,p{margin:0}h1{font-size:clamp(24px,4vw,36px);letter-spacing:-.03em}h2{font-size:18px}h3{font-size:16px}
-.hero,.card{border:1px solid var(--line);border-radius:14px;padding:16px;background:var(--surface);min-width:0}
-.hero{background:linear-gradient(115deg,#142e50,#201c38);padding:clamp(16px,4vw,30px);margin-bottom:12px}
-.kicker{color:var(--blue);font-size:11px;letter-spacing:.14em;font-weight:700}.meta{margin-top:6px}
-.section-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin:24px 0 10px}
-.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.grow{flex:1;min-width:0}.stack>*+*{margin-top:10px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,335px),1fr));gap:12px}
-.overview{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:8px 0}.overview:empty{display:none}
-.tile{padding:10px 14px}.tile b{display:block;font-size:21px}
-.account{border-top:3px solid #528ded}.account[data-type="codex"]{border-top-color:#a68af5}
-.identity h3,.identity p,.facts dd{overflow-wrap:anywhere}
-.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;background:#283750;color:#c5d3e5;white-space:nowrap}
-.badge.relogin{background:#5a3a1e;color:#ffd9a0}
-.siwc{background:#183b63;color:#a5d2ff}.codex{background:#392c60;color:#dcc9ff}.plan{background:#203d46;color:#a5e1df}
-.ok{background:#193c31;color:var(--green)}.cool{background:#43371c;color:#ffda8f}.expired{background:#482734;color:var(--red)}
-.facts{display:grid;grid-template-columns:minmax(85px,auto) minmax(0,1fr);gap:5px 10px;margin:0;font-size:13px}
-.facts dt{color:var(--muted)}.facts dd{margin:0}.mono,code,textarea{font-family:ui-monospace,Consolas,monospace}
-.stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));background:#0e1728;border-radius:9px;padding:8px;text-align:center}
-.stats b{display:block;font-size:16px;color:var(--ink);overflow-wrap:anywhere}
-button,.button{background:#2d60a9;color:#fff;border:1px solid transparent;border-radius:8px;padding:6px 11px;cursor:pointer;font:inherit;text-decoration:none}
-button:hover,.button:hover{background:#3877ca}button:disabled{opacity:.55;cursor:wait}
-button.ghost,.button.ghost{background:#22334c}button.ghost:hover,.button.ghost:hover{background:#304969}
-button.danger{background:transparent;border-color:#654252;color:var(--red)}button.danger:hover{background:#482734}
-input,textarea,select{background:#0b1424;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:7px 9px;font:inherit;max-width:100%}
-textarea{display:block;width:100%;resize:vertical}#key{flex:1;min-width:min(100%,220px)}
-:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
-.kv{color:var(--muted);font-size:12px}.err{color:var(--red);font-size:12px;overflow-wrap:anywhere}
-.msg{font-size:13px;overflow-wrap:anywhere}.msg.good{color:var(--green)}.msg.bad{color:var(--red)}#msg:not(:empty){margin:8px 0}
-.quota{border-top:1px solid var(--line);padding-top:8px}.quota summary{cursor:pointer}
-.pool{max-height:clamp(340px,54vh,610px)}
-#usage-summary{grid-template-columns:repeat(4,minmax(0,1fr));font-variant-numeric:tabular-nums}
-#usage-summary b{overflow-wrap:anywhere}#usage-summary .tile:first-child b{color:var(--blue)}
-#usage-summary .tile:last-child b{color:var(--green)}.usage-tools{margin:12px 0 8px}
-.usage{max-height:clamp(280px,45vh,480px)}.usage .bar{height:4px;margin-top:4px}
-.usage td:first-child{max-width:225px;overflow:hidden;text-overflow:ellipsis}
-@media(max-width:800px){#usage-summary{grid-template-columns:1fr 1fr}#usage-summary b{font-size:17px}.usage td:first-child{max-width:125px}}
-.pool table,.usage table{font-variant-numeric:tabular-nums;white-space:nowrap}
-:is(.pool,.usage) th{position:sticky;top:0;z-index:2}:is(.pool,.usage) :is(td,th):first-child{position:sticky;left:0;background:var(--surface);z-index:1}
-:is(.pool,.usage) th:first-child{z-index:3;background:#17253b}:is(.pool,.usage) a{display:block;max-width:clamp(110px,18vw,225px);color:var(--blue);text-decoration:none;overflow:hidden;text-overflow:ellipsis}
-:is(.pool,.usage) a:hover{text-decoration:underline}.pool button{font-size:12px;padding:3px 8px}
-.pool .bar{height:5px;width:100%}.meter{display:grid;gap:3px;max-width:135px}.meter .kv{font-weight:400}
-.pool td,.usage td{padding:7px 10px}.pool th,.usage th{padding:9px 10px}
-.usage td:not(:first-child),.usage th:not(:first-child){text-align:right}.usage tbody tr:first-child{font-weight:600;color:var(--blue)}
-.note{margin-top:7px}.account:target{outline:2px solid var(--blue);scroll-margin-top:10px}
-@media(max-width:640px){#quota-summary{grid-template-columns:1fr 1fr}#quota-summary>:last-child{grid-column:1/-1}.section-head{flex-wrap:wrap}.pool td,.pool th{padding:6px}.pool th{white-space:normal}.meter{max-width:98px}#quota-summary b{font-size:17px}
-.pool td:first-child .kv{display:block;max-width:110px;overflow:hidden;text-overflow:ellipsis}}
-.bar{height:8px;border-radius:999px;background:#22334c;overflow:hidden}
-.bar i{display:block;height:100%;background:var(--green);border-radius:999px;transition:width .4s}
-.bar i.warn{background:#ffda8f}.bar i.hot{background:var(--red)}
-.chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
-.chip{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;background:#22334c;color:var(--muted);border:1px solid var(--line)}
-.chip.ok{background:#193c31;color:var(--green);border-color:transparent}
-.chip.hot{background:#482734;color:var(--red);border-color:transparent}
-.profline{margin:6px 0}.quota .raw{margin-top:6px}
-pre{background:#0b1424;padding:8px;border-radius:6px;overflow:auto;font-size:12px;max-height:220px}
-.table-card{overflow:auto;padding:0}table{border-collapse:collapse;width:100%;font-size:13px}
-td,th{padding:8px 12px;text-align:left}th{color:var(--muted);background:#17253b}tbody tr+tr{border-top:1px solid var(--line)}
-code{background:#0b1424;padding:2px 5px;border-radius:4px;font-size:12px}
-@media(max-width:500px){.identity{flex-basis:100%}.tile{padding:8px 10px}}
+body{font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--ink);margin:0;padding:clamp(12px,2.4vw,28px);max-width:1500px;margin:0 auto}
+h1{font-size:clamp(22px,3vw,30px);letter-spacing:-.02em;margin:0}h2{font-size:15px;margin:0}
+.top{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-start;justify-content:space-between;margin-bottom:18px}
+.title-sub{color:var(--muted);font-size:12px;margin-top:4px}
+.top-right{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.pill{padding:5px 12px;border-radius:999px;font-size:12px;border:1px solid var(--line);background:var(--surface);white-space:nowrap}
+.pill.on{color:var(--green);border-color:#2c5a43;background:#16281f}
+.pill.cur{color:var(--ink);background:var(--surface2)}
+.tabs{display:flex;gap:6px;border-bottom:1px solid var(--line);margin:0 0 14px}
+.tab{padding:9px 16px;cursor:pointer;color:var(--muted);border:none;background:none;font:inherit;font-weight:600;border-bottom:2px solid transparent;margin-bottom:-1px}
+.tab.active{color:var(--ink);border-bottom-color:var(--blue)}
+.tab:hover{color:var(--ink)}
+.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:14px}
+button,.btn{background:var(--blue);color:#fff;border:1px solid transparent;border-radius:7px;padding:7px 13px;cursor:pointer;font:inherit;font-weight:600}
+button:hover,.btn:hover{background:#6c9bf5}
+button.ghost{background:var(--surface2);color:var(--ink);border-color:var(--line)}
+button.ghost:hover{background:#262c38}
+button.danger{background:#3a2228;color:var(--red);border-color:#5a2f38}
+button.danger:hover{background:#4d2a32}
+button:disabled{opacity:.5;cursor:wait}
+input,select,textarea{background:#0d1016;color:var(--ink);border:1px solid var(--line);border-radius:7px;padding:7px 9px;font:inherit;max-width:100%}
+textarea{display:block;width:100%;resize:vertical}
+#key{flex:1;min-width:220px}
+input[type=checkbox]{accent-color:var(--blue)}
+.keybar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:14px}
+.kv{color:var(--muted);font-size:12px}
+.msg{font-size:12px}.msg.good{color:var(--green)}.msg.bad{color:var(--red)}
+#msg:not(:empty){margin:6px 0 12px}
+.mono{font-family:ui-monospace,Consolas,"Courier New",monospace}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px}
+.panel{display:none}.panel.show{display:block}
+.table-wrap{overflow:auto;background:var(--surface);border:1px solid var(--line);border-radius:10px}
+table{border-collapse:collapse;width:100%;font-size:12.5px;font-variant-numeric:tabular-nums}
+th,td{padding:9px 12px;text-align:left;white-space:nowrap;border-bottom:1px solid var(--line)}
+th{color:var(--muted);font-weight:600;background:#12151c;position:sticky;top:0;z-index:2;cursor:default}
+tbody tr:hover{background:#1c212c}
+tbody tr.cur{background:#1a2740;box-shadow:inset 3px 0 var(--blue)}
+tbody tr:last-child td{border-bottom:none}
+td.email,th.email{max-width:250px;overflow:hidden;text-overflow:ellipsis}
+.badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:11.5px;font-weight:600;white-space:nowrap}
+.badge.ok{color:var(--green);background:#163024}
+.badge.cool{color:var(--amber);background:#3a2f16}
+.badge.off{color:var(--muted);background:#262b35}
+.badge.err{color:var(--red);background:#3a2026}
+.badge.rel{color:var(--amber);background:#3a2f16}
+.badge.siwc{color:var(--blue2);background:#1b2c48}
+.badge.codex{color:#c3a6ff;background:#2e2547}
+.rate{color:var(--green);font-weight:600}
+.rate.mid{color:var(--amber)}.rate.low{color:var(--red)}
+.errcell{color:var(--red);max-width:230px;overflow:hidden;text-overflow:ellipsis}
+.bar{height:4px;border-radius:999px;background:#262c38;margin-top:4px;overflow:hidden;min-width:70px}
+.bar i{display:block;height:100%;background:var(--green);border-radius:999px}
+.bar i.warn{background:var(--amber)}.bar i.hot{background:var(--red)}
+.mini{font-size:11px;color:var(--muted)}
+.rowbtns{display:flex;gap:5px}
+.rowbtns button{font-size:11.5px;padding:3px 9px}
+.section-title{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin:20px 0 10px}
+.overview{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:14px}
+.tile b{display:block;font-size:20px;margin-bottom:2px}
+.addcard{max-width:760px}
+.addcard .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px}
+.events{font-size:12px;max-height:300px;overflow:auto}
+.events div{padding:5px 0;border-bottom:1px solid var(--line)}
+.events div:last-child{border-bottom:none}
+.usage-controls{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:12px}
+.usage-controls label{display:flex;gap:6px;align-items:center;color:var(--muted);font-size:12px}
+.note{color:var(--muted);font-size:11.5px;margin-top:8px;line-height:1.6}
+.link{color:var(--blue2);text-decoration:none;cursor:pointer}
+.link:hover{text-decoration:underline}
+@media(max-width:760px){
+  .top{flex-direction:column}
+  th,td{padding:7px 9px}
+  #key{min-width:140px}
+}
 </style>
 </head>
 <body>
-<header class="hero">
-  <p class="kicker">TAILSCALE · API GATEWAY</p>
-  <h1>SIWC 网关管理</h1>
-  <p class="kv meta" id="meta">SIWC / Codex OAuth · OpenAI 兼容 API</p>
-</header>
-<div id="keybar" class="card row">
-  <label for="key" class="kv">API Key</label>
+<div class="top">
+  <div>
+    <h1>Breezy 账号管理器</h1>
+    <div class="title-sub" id="meta">http://127.0.0.1:8318 · Codex 经由该网关调用网页版模型</div>
+  </div>
+  <div class="top-right">
+    <span class="pill on" id="servicePill">服务：在线</span>
+    <span class="pill cur" id="curPill">当前账号：—</span>
+    <span class="pill" id="authPill" style="display:none">未鉴权</span>
+    <button class="ghost" id="keyToggle" onclick="toggleKeybar()" style="font-size:11px;padding:3px 8px;opacity:.55">密钥</button>
+  </div>
+</div>
+
+<div class="keybar" id="keybar" style="display:none">
+  <label class="kv" for="key">API Key</label>
   <input id="key" type="password" autocomplete="off" placeholder="服务器上用 key 命令查询">
   <button onclick="saveKey()">保存</button>
-  <button class="ghost" onclick="load()">刷新</button>
+  <button class="ghost" onclick="load()">刷新列表</button>
   <label class="kv"><input type="checkbox" id="auto" checked> 自动刷新 · 10s</label>
-  <span id="keystat" class="kv" role="status"></span>
+  <span class="kv" id="keystat"></span>
 </div>
 <div id="msg" class="msg" role="status"></div>
-<section id="dashboard" hidden>
-  <div class="section-head"><h2>Token 用量与提示缓存</h2>
-    <div class="row"><span class="kv" id="usage-since"></span>
-      <label class="kv">统计范围 <select id="usage-window">
-        <option value="usage_total">累计</option><option value="usage_5h">近 5 小时</option>
-      </select></label>
-    </div>
+
+<div class="tabs">
+  <button class="tab active" data-tab="accounts" onclick="switchTab('accounts')">账号管理</button>
+  <button class="tab" data-tab="usage" onclick="switchTab('usage')">Token 用量与提示缓存</button>
+</div>
+
+<!-- ============ 账号管理面板 ============ -->
+<div class="panel show" id="panel-accounts">
+  <div class="toolbar">
+    <button class="ghost" onclick="load()">刷新列表</button>
+    <button onclick="openAdd()">新增账号…</button>
+    <button class="ghost" id="btnSwitch" onclick="batchAction('switch')">切换到此账号</button>
+    <button class="ghost" id="btnTest" onclick="batchAction('test')">测试选中</button>
+    <button class="ghost" id="btnTestAll" onclick="batchAction('testall')">全部测试</button>
+    <button class="danger" id="btnRemove" onclick="batchAction('remove')">删除账号</button>
+    <span class="kv" id="selHint">勾选行后可执行批量操作 · 单击行选中</span>
   </div>
-  <div id="usage-summary" class="overview"></div>
-  <div class="row usage-tools">
-    <label class="kv">分组 <select id="usage-group">
+  <div class="overview" id="overview"></div>
+  <div class="table-wrap">
+    <table aria-label="账号列表">
+      <thead><tr>
+        <th style="width:34px">当前</th>
+        <th style="width:56px">ID</th>
+        <th class="email">邮箱</th>
+        <th>状态</th>
+        <th style="text-align:right">请求</th>
+        <th style="text-align:right">成功率</th>
+        <th style="text-align:right">5h 缓存率<br><span class="mini">未缓存输入</span></th>
+        <th style="text-align:right">Token 剩余</th>
+        <th>最后错误</th>
+      </tr></thead>
+      <tbody id="acctRows"><tr><td colspan="9" class="kv">鉴权后查看账号。</td></tr></tbody>
+    </table>
+  </div>
+
+  <div class="section-title"><h2>账号详情与操作</h2><span class="kv" id="detailHint">选中账号后可续期/启停/重登</span></div>
+  <div id="accountDetail" class="card kv">鉴权后查看账号详情。</div>
+
+  <div class="section-title"><h2>事件</h2><span class="kv">自动重登 / 审计留存 · 最近 20 条</span></div>
+  <div id="events" class="card events kv">鉴权后查看事件。</div>
+
+  <div class="section-title" style="display:none"><h2>模型目录</h2><span class="kv">可用账号的缓存目录 · 去重</span></div>
+  <div class="table-wrap" style="display:none"><table>
+    <thead><tr><th>模型</th><th>名称</th><th>上下文</th><th>最大</th><th>推理档位</th><th>套餐</th></tr></thead>
+    <tbody id="modelrows"><tr><td colspan="6" class="kv">鉴权后查看模型。</td></tr></tbody>
+  </table></div>
+</div>
+
+<!-- ============ Token 用量面板 ============ -->
+<div class="panel" id="panel-usage">
+  <div class="usage-controls">
+    <label>统计范围 <select id="usage-window"><option value="usage_total">累计</option><option value="usage_5h">近 5 小时</option></select></label>
+    <label>分组 <select id="usage-group">
       <option value="accounts">账号</option><option value="providers">账号类型</option>
       <option value="models">请求模型</option><option value="cache">缓存命中情况</option>
       <option value="channels">传输通道</option><option value="tiers">服务档位</option><option value="overall">会话续轮</option>
     </select></label>
-    <label class="kv">按 <select id="usage-sort">
+    <label>按 <select id="usage-sort">
       <option value="total_tokens">总 Token</option><option value="input_tokens">输入</option><option value="output_tokens">输出</option>
       <option value="cached_tokens">缓存命中</option><option value="uncached_tokens">未缓存输入</option>
       <option value="cache_hit_percent">缓存命中率</option><option value="responses">响应次数</option>
     </select> 降序</label>
-    <span class="kv" id="usage-hint"></span>
+    <span class="kv" id="usage-since"></span>
   </div>
-  <div class="card table-card usage"><table aria-label="网关与分类 Token 用量">
-    <thead><tr><th id="usage-label">账号</th><th>总 Token</th><th>输入</th><th>输出</th><th>其中推理</th>
-      <th>缓存命中率</th><th>命中输入</th><th>未缓存输入</th><th>无明细输入</th><th>命中 / 有明细<br>有用量 / 响应</th></tr></thead>
+  <div class="overview" id="usage-summary"></div>
+  <div class="table-wrap"><table aria-label="Token 用量">
+    <thead><tr><th id="usage-label">账号</th><th style="text-align:right">总 Token</th><th style="text-align:right">输入</th>
+      <th style="text-align:right">输出</th><th style="text-align:right">其中推理</th><th style="text-align:right">缓存命中率</th>
+      <th style="text-align:right">命中输入</th><th style="text-align:right">未缓存输入</th><th style="text-align:right">无明细输入</th>
+      <th style="text-align:right">命中/明细<br>有用量/响应</th></tr></thead>
     <tbody id="usage-rows"></tbody>
   </table></div>
-  <p class="kv note">命中率 = 命中输入 ÷ 有缓存明细的输入。一次响应读取至少 1 个缓存 token 即算命中。未报告缓存明细的输入单列，不算未命中。缓存已计入输入，推理已计入输出。用量不能直接折算为订阅剩余额度。</p>
-  <div class="section-head"><h2>额度使用情况</h2>
+  <p class="note">命中率 = 命中输入 ÷ 有缓存明细的输入。一次响应读取至少 1 个缓存 token 即算命中。未报告缓存明细的输入单列，不算未命中。缓存已计入输入，推理已计入输出。用量不能直接折算为订阅剩余额度。</p>
+
+  <div class="section-title"><h2>额度使用情况</h2>
     <label class="kv">排序 <select id="pool-sort">
       <option value="short">5 小时已用最少</option><option value="week">7 天已用最少</option>
-      <option value="reset">最早重置</option><option value="uncached">近 5 小时未缓存输入最多</option>
+      <option value="reset">最早重置</option><option value="uncached">近 5h 未缓存输入最多</option>
     </select></label>
   </div>
-  <div id="quota-summary" class="overview"></div>
-  <div class="card table-card pool"><table aria-label="所有账号已用额度">
-    <thead><tr><th>账号 · 点击管理</th><th>5 小时已用 / 额度</th><th>7 天已用 / 额度</th><th>状态</th><th>Credits</th>
-      <th>近 5h 缓存率<br>未缓存输入</th><th>额度快照</th></tr></thead>
+  <div class="overview" id="quota-summary"></div>
+  <div class="table-wrap"><table aria-label="额度">
+    <thead><tr><th>账号</th><th>5 小时已用 / 额度</th><th>7 天已用 / 额度</th><th>状态</th>
+      <th>Credits</th><th style="text-align:right">近 5h 缓存率<br>未缓存输入</th><th>额度快照</th></tr></thead>
     <tbody id="pool-rows"></tbody>
   </table></div>
   <p class="kv note" id="quota-note"></p>
-</section>
-<div class="section-head"><h2>账号管理</h2><span class="kv">轮换 · 自动续期</span></div>
-<div id="overview" class="overview"></div>
-<div id="accounts" class="grid"><p class="card kv">鉴权后查看账号。</p></div>
-<div class="section-head"><h2>事件</h2><span class="kv">自动重登 / 审计留存 · 最近 20 条</span></div>
-<div id="events" class="card kv">鉴权后查看事件。</div>
-<div class="section-head"><h2>添加账号</h2><span class="kv">浏览器授权 · 15 分钟有效</span></div>
-<div class="card stack">
+</div>
+
+<!-- ============ 新增账号弹层 ============ -->
+<div id="addModal" class="card addcard" style="display:none;margin-top:18px">
+  <div class="section-title"><h2>添加账号</h2><span class="kv">浏览器授权 · 15 分钟有效</span></div>
   <div class="row">
     <label for="acct-type">账号类型</label>
     <select id="acct-type" onchange="setLoginType()"><option value="siwc">SIWC</option><option value="codex">Codex OAuth</option></select>
     <button id="login-new" onclick="loginNew()">① 生成授权链接</button>
+    <button class="ghost" onclick="closeAdd()">关闭</button>
   </div>
   <p class="kv" id="loginhint"></p>
-  <div id="authurl" class="stack" hidden>
-    <textarea id="aurl" rows="2" aria-label="授权链接" readonly></textarea>
-    <div class="row">
-      <a id="open-auth" class="button ghost" target="_blank" rel="noopener noreferrer">打开授权页</a>
+  <div id="authurl" style="display:none;margin:8px 0">
+    <textarea id="aurl" rows="2" readonly aria-label="授权链接"></textarea>
+    <div class="row" style="margin-top:6px">
+      <a id="open-auth" class="btn ghost" target="_blank" rel="noopener noreferrer">打开授权页</a>
       <button class="ghost" onclick="copyUrl()">复制授权链接</button>
     </div>
   </div>
-  <textarea id="cburl" rows="2" aria-label="完整回调地址" autocomplete="off" spellcheck="false"></textarea>
-  <div class="row"><button id="login-submit" onclick="loginSubmit()">③ 提交回调入库</button><span id="loginmsg" class="msg" role="status"></span></div>
+  <textarea id="cburl" rows="2" placeholder="粘贴完整回调 URL" autocomplete="off" spellcheck="false"></textarea>
+  <div class="row" style="margin-top:8px"><button id="login-submit" onclick="loginSubmit()">③ 提交回调入库</button><span id="loginmsg" class="msg"></span></div>
 </div>
-<div class="section-head"><h2>模型目录</h2><span class="kv">可用账号的缓存目录 · 去重</span></div>
-<div class="card table-card"><table id="models">
-  <thead><tr><th>模型</th><th>名称</th><th>上下文</th><th>最大</th><th>推理档位</th><th>套餐</th></tr></thead>
-  <tbody id="modelrows"><tr><td colspan="6" class="kv">鉴权后查看模型。</td></tr></tbody>
-</table></div>
-<div class="section-head"><h2>常驻代理</h2><span class="kv">免 SSH 隧道</span></div>
-<div class="card kv" id="proxyinfo">可选服务，默认仅本机可用。</div>
+
 <script>
 const $=id=>document.getElementById(id);
 const params=new URLSearchParams(location.search);
 let KEY=params.get("key")||localStorage.getItem("siwc_key")||"";
-let DATA=null,OFF=0,REV=0;
+let DATA=null,OFF=0,REV=0,SELECTED=null;
 const BUSY=new Set();
-if(KEY){$("key").value=KEY;localStorage.setItem("siwc_key",KEY);}
+if(KEY){$("key").value=KEY;localStorage.setItem("siwc_key",KEY);}else{$("keybar").style.display="flex";}
+function toggleKeybar(){const el=$("keybar");el.style.display=(el.style.display==="none"?"flex":"none");if(el.style.display==="flex")setTimeout(()=>$("key").focus(),0);}
 if(params.has("key")){params.delete("key");history.replaceState(null,"",location.pathname+(params.size?"?"+params:"")+location.hash);}
 $("key").addEventListener("keydown",e=>{if(e.key==="Enter")saveKey();});
-function saveKey(){
-  const key=$("key").value.trim();
-  if(KEY!==key){KEY=key;localStorage.setItem("siwc_key",KEY);clearData();setLoginType();msg("");}
-  load();
-}
+function saveKey(){const k=$("key").value.trim();if(KEY!==k){KEY=k;localStorage.setItem("siwc_key",KEY);clearData();setLoginType();msg("");}load();}
 function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 async function api(path,method="GET",body){
   if(!KEY)throw new Error("请先输入 API Key");
@@ -2035,67 +2101,159 @@ async function api(path,method="GET",body){
   return d;
 }
 function msg(t,good,id="msg"){$(id).textContent=t;$(id).className="msg "+(good?"good":"bad");}
-function fmtDur(s){
-  s=Math.max(0,Math.ceil(s));const d=Math.floor(s/86400),h=Math.floor(s/3600)%24,m=Math.floor(s/60)%60;
-  return d?`${d} 天 ${h} 小时 ${m} 分`:(h?`${h} 小时 `:"")+(m||h?`${m} 分 `:"")+`${s%60} 秒`;
-}
-function fmtReset(seconds){
-  const s=Math.max(0,Math.ceil(seconds)),days=Math.floor(s/86400);
-  const clock=[Math.floor(s/3600)%24,Math.floor(s/60)%60,s%60].map(n=>String(n).padStart(2,"0"));
-  return (days?days+"天 "+clock.slice(0,2).join(":"):clock.join(":"))+" 后重置";
-}
+function fmtDur(s){s=Math.max(0,Math.ceil(s));const d=Math.floor(s/86400),h=Math.floor(s/3600)%24,m=Math.floor(s/60)%60;return d?`${d}天${h}小时`:(h?`${h}小时`:"")+(m?m+"分":`${s%60}秒`);}
+function fmtReset(s){const x=Math.max(0,Math.ceil(s)),d=Math.floor(x/86400),c=[Math.floor(x/3600)%24,Math.floor(x/60)%60,x%60].map(n=>String(n).padStart(2,"0"));return(d?d+"天 "+c.slice(0,2).join(":"):c.join(":"))+" 后重置";}
 function fmtTime(t){return t?new Date(t*1000).toLocaleString():"—";}
-function fmtNum(n){return Number.isFinite(n)?n.toLocaleString():"—";}
+function fmtNum(n){return Number.isFinite(n)?Number(n).toLocaleString():"—";}
+function pct(n){return Number.isFinite(n)?Number(n.toFixed(2))+"%":"—";}
+function cachePct(u){return pct(u?.cache_hit_percent);}
 function clearData(){
-  DATA=null;$("meta").textContent="SIWC / Codex OAuth · OpenAI 兼容 API";$("overview").innerHTML="";
-  $("dashboard").hidden=true;
-  for(const id of ["quota-summary","pool-rows","usage-rows","usage-summary","usage-since","usage-hint"])$(id).innerHTML="";
-  $("accounts").innerHTML='<p class="card kv">鉴权后查看账号。</p>';
+  DATA=null;SELECTED=null;$("meta").textContent="http://127.0.0.1:8318 · Codex 经由该网关调用网页版模型";$("overview").innerHTML="";
+  $("acctRows").innerHTML='<tr><td colspan="9" class="kv">鉴权后查看账号。</td></tr>';
+  $("accountDetail").innerHTML='鉴权后查看账号详情。';$("events").innerHTML="鉴权后查看事件。";
   $("modelrows").innerHTML='<tr><td colspan="6" class="kv">鉴权后查看模型。</td></tr>';
-  $("proxyinfo").textContent="可选服务，默认仅本机可用。";
-  $("events").textContent="鉴权后查看事件。";
+  for(const id of ["quota-summary","pool-rows","usage-rows","usage-summary","usage-since"])$(id).innerHTML="";
+  $("curPill").textContent="当前账号：—";
+  $("authPill").textContent="未鉴权";$("authPill").className="pill";
 }
 async function load(){
   const rev=++REV;
-  if(!KEY){$("keystat").textContent="请先输入 API Key";return;}
-  try{
-    const d=await api("/admin/status");if(rev!==REV)return;
-    OFF=d.time-Date.now()/1000;$("keystat").textContent="✓ 已鉴权";render(d);
-  }catch(e){if(rev!==REV)return;if(e.status===401)clearData();$("keystat").textContent="连接失败："+e.message;}
+  if(!KEY){$("keystat").textContent="请先输入 API Key";$("authPill").textContent="未鉴权";$("authPill").className="pill";return;}
+  try{const d=await api("/admin/status");if(rev!==REV)return;OFF=d.time-Date.now()/1000;
+    $("keystat").textContent="✓ 已鉴权";$("authPill").textContent="✓ 已鉴权";$("authPill").className="pill on";render(d);
+  }catch(e){if(rev!==REV)return;if(e.status===401)clearData();$("keystat").textContent="连接失败："+e.message;$("authPill").textContent="连接失败";$("authPill").className="pill";}
 }
-function pct(n){return Number.isFinite(n)?Number(n.toFixed(2))+"%":"—";}
-function cachePct(u){return pct(u?.cache_hit_percent);}
+function switchTab(name){
+  document.querySelectorAll(".tab").forEach(t=>t.classList.toggle("active",t.dataset.tab===name));
+  $("panel-accounts").classList.toggle("show",name==="accounts");
+  $("panel-usage").classList.toggle("show",name==="usage");
+}
+function statusOf(a,t){
+  if(a.status==="disabled")return["off","已停用"];
+  if(a.status==="relogin")return["rel","待重登"];
+  const cool=a.cooldown_until-t;if(cool>0)return["cool","冷却 "+fmtDur(cool)];
+  if(a.expires_at-t<=0)return["err","Token 已过期"];
+  return["ok","可用"];
+}
+function renderAccountTable(){
+  if(!DATA)return;
+  const t=Date.now()/1000+OFF;
+  $("acctRows").innerHTML=DATA.accounts.map((a,i)=>{
+    const [cls,label]=statusOf(a,t);
+    const rate=a.requests?a.successes/a.requests*100:null;
+    const rateCls=rate===null?"":rate>=90?"rate":rate>=70?"rate mid":"rate low";
+    const u5=DATA.usage_5h.accounts?.[a.id],uc=DATA.usage_total.accounts?.[a.id];
+    const live5=Number.isFinite(u5?.cache_hit_percent);
+    const u=live5?u5:uc;
+    const cache=u?.cache_hit_percent;
+    const cacheCls=Number.isFinite(cache)?(cache>=20?"rate":cache>=5?"rate mid":"rate low"):"kv";
+    const cacheTitle=Number.isFinite(cache)?(live5?"近 5 小时缓存命中率":"累计缓存命中率（近 5h 无请求）"):"暂无缓存数据";
+    const credits=a.quota_summary?.credits_balance??"—";
+    const err=a.last_error?`<span class="errcell" title="${esc(a.last_error)}">${esc(a.last_error)}</span>`:'<span class="kv">—</span>';
+    const cur=SELECTED===a.id?"cur":"";
+    return `<tr class="${cur}" data-id="${esc(a.id)}" onclick="selectAccount('${esc(a.id)}')">
+      <td>${SELECTED===a.id?'<span style="color:var(--blue)">● 在用</span>':'<span class="kv">—</span>'}</td>
+      <td class="mono">${esc(a.id)}</td>
+      <td class="email" title="${esc(a.email||"")}">${esc(a.email||"邮箱未提供")}</td>
+      <td><span class="badge ${cls}">${label}</span> <span class="badge ${a.type==="codex"?"codex":"siwc"}">${a.type==="codex"?"Codex":"SIWC"}</span></td>
+      <td style="text-align:right">${fmtNum(a.requests)}</td>
+      <td style="text-align:right" class="${rateCls}">${rate===null?"—":rate.toFixed(0)+"%"}</td>
+      <td style="text-align:right" title="${cacheTitle}"><span class="${cacheCls}">${cachePct(u)}</span><div class="mini">${fmtNum(u?.uncached_tokens)}</div></td>
+      <td style="text-align:right">${esc(credits)}</td>
+      <td>${err}</td></tr>`;
+  }).join("")||'<tr><td colspan="9" class="kv">暂无账号，请点「新增账号」。</td></tr>';
+}
+function renderDetail(){
+  if(!DATA){$("accountDetail").innerHTML="鉴权后查看账号详情。";return;}
+  const a=DATA.accounts.find(x=>x.id===SELECTED);
+  if(!a){$("accountDetail").innerHTML='<span class="kv">选中一行账号后可查看详细操作。</span>';$("detailHint").textContent="选中账号后可续期/启停/重登";return;}
+  const t=Date.now()/1000+OFF;const busy=BUSY.has(a.id)?" disabled":"";
+  const [cls,label]=statusOf(a,t);
+  $("detailHint").textContent=a.id+" · "+label;
+  $("accountDetail").innerHTML=`<div style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;margin-bottom:10px">
+      <b>${esc(a.email||a.id)}</b><span class="badge ${cls}">${label}</span>
+      <span class="kv mono">${esc(a.id)}</span><span class="kv">${esc(a.plan||"套餐未提供")}</span></div>
+    <div style="display:flex;flex-wrap:wrap;gap:18px;margin-bottom:10px">
+      <span class="kv">Account ID <b class="mono">${esc(a.account_id||"—")}</b></span>
+      <span class="kv">Token 到期 <b>${a.expires_at-t>0?fmtDur(a.expires_at-t):"已过期"}</b></span>
+      <span class="kv">最近续期 <b>${fmtTime(a.last_refresh)}</b></span>
+      <span class="kv">模型目录 <b>${fmtNum(a.models_count)}</b></span></div>
+    <div style="display:flex;flex-wrap:wrap;gap:18px;margin-bottom:10px">
+      <span class="kv">请求 <b>${fmtNum(a.requests)}</b></span>
+      <span class="kv">成功 <b>${fmtNum(a.successes)}</b></span>
+      <span class="kv">失败 <b>${fmtNum(a.failures)}</b></span>
+      <span class="kv">活跃会话 <b>${fmtNum(a.active_sessions)}</b></span>
+      <span class="kv">绑定合计 <b>${fmtNum(a.bound_sessions)}</b></span>
+      <span class="kv">推理中 <b>${fmtNum(a.in_flight)}</b></span></div>
+    ${a.last_error?`<p class="msg bad" style="margin-bottom:10px">最近错误：${esc(a.last_error)}</p>`:""}
+    <div class="rowbtns">
+      <button data-act="refresh" data-id="${esc(a.id)}"${busy}>强制续期</button>
+      <button class="ghost" data-act="toggle" data-id="${esc(a.id)}"${busy}>${a.status==="disabled"?"启用":"禁用"}</button>
+      <button class="ghost" data-act="quota" data-id="${esc(a.id)}"${busy}>刷新额度</button>
+      <button class="ghost" data-act="relogin" data-id="${esc(a.id)}"${busy}>重新登录</button>
+      <button class="danger" data-act="remove" data-id="${esc(a.id)}"${busy}>删除</button>
+    </div>`;
+}
+function selectAccount(id){SELECTED=id;renderAccountTable();renderDetail();}
+async function detailAction(e){
+  const btn=e.target.closest("button[data-act]");if(!btn)return;
+  const id=btn.dataset.id,kind=btn.dataset.act;
+  const a=DATA?.accounts.find(x=>x.id===id);if(!a||BUSY.has(id))return;
+  if(kind==="remove"&&!confirm("确认删除账号 "+id+"？凭证将从网关删除。"))return;
+  if(kind==="relogin"&&!confirm("确认重新登录 "+id+"？将自动跑浏览器授权并原地替换 token。"))return;
+  BUSY.add(id);btn.disabled=true;
+  try{
+    const enabled=a.status==="disabled",path=kind==="quota"?"/admin/quota":"/accounts/"+kind;
+    const r=await api(path,"POST",kind==="toggle"?{id,enabled}:{id});
+    if(kind==="refresh")msg(id+(r.ok?" 续期成功":" 续期失败："+(r.account?.last_error||"请查看状态")),r.ok);
+    if(kind==="toggle")msg(id+(enabled?" 已启用":" 已禁用"),true);
+    if(kind==="quota")msg(id+" · "+(r.quota?.available?"已获取上游数据":"未获取到额度，请查看探测状态"),r.quota?.available);
+    if(kind==="remove"){msg(id+" 已删除",true);SELECTED=null;}
+    if(kind==="relogin")msg(id+" 已加入重登队列（后台自动执行，见事件面板）",true);
+  }catch(e){msg(e.message,false);}finally{BUSY.delete(id);load();}
+}
+$("accountDetail").addEventListener("click",detailAction);
+async function batchAction(kind){
+  if(!SELECTED&&kind!=="testall"){msg("请先勾选一个账号",false);return;}
+  if(kind==="switch"){msg("当前账号由网关自动轮换与会话绑定决定，无手动锁定接口；可用「禁用其它账号」实现固定使用。",false);return;}
+  const targets=kind==="testall"?DATA.accounts.map(a=>a.id):[SELECTED];
+  if(kind==="remove"&&!confirm("确认删除账号 "+SELECTED+"？凭证将从网关删除。"))return;
+  for(const id of targets){
+    if(BUSY.has(id))continue;BUSY.add(id);
+    try{
+      if(kind==="test"||kind==="testall"){
+        const r=await api("/accounts/refresh","POST",{id});
+        const q=await api("/admin/quota","POST",{id});
+        msg(id+" 测试完成 · 续期"+(r.ok?"成功":"失败")+" · 额度"+(q.quota?.available?"已获取":"未提供"),true);
+      }else if(kind==="remove"){
+        await api("/accounts/remove","POST",{id});msg(id+" 已删除",true);SELECTED=null;
+      }
+    }catch(e){msg(id+"："+e.message,false);}finally{BUSY.delete(id);}
+  }
+  load();
+}
+function openAdd(){$("addModal").style.display="block";$("addModal").scrollIntoView({behavior:"smooth"});}
+function closeAdd(){$("addModal").style.display="none";}
 function renderUsage(){
   if(!DATA)return;
-  const windowKey=$("usage-window").value,usage=DATA[windowKey],all=usage.overall.total||{};
-  const group=$("usage-group").value,sort=$("usage-sort").value;
-  const since=$("usage-since");
-  since.className=usage.storage_error?"err":"kv";
-  since.textContent=windowKey==="usage_5h"?"仅当前进程":usage.storage_error?"统计文件读写失败，累计可能不完整":
-    usage.since?"自 "+fmtTime(usage.since)+" 起":"等待首个响应";
-  function tile(label,value,detail){
-    return `<div class="card tile"><span class="kv">${label}</span><b>${value}</b><span class="kv">${detail}</span></div>`;
-  }
-  const reports=`${fmtNum(all.usage_reports||0)} / ${fmtNum(all.responses||0)} 次响应有用量`+
-    (all.partial_reports?`（${fmtNum(all.partial_reports)} 次明细不全）`:"");
+  const wk=$("usage-window").value,usage=DATA[wk],all=usage.overall.total||{};
+  const group=$("usage-group").value,sort=$("usage-sort").value,since=$("usage-since");
+  since.className=usage.storage_error?"msg bad kv":"kv";
+  since.textContent=wk==="usage_5h"?"仅当前进程":usage.storage_error?"统计文件读写失败，累计可能不完整":usage.since?"自 "+fmtTime(usage.since)+" 起":"等待首个响应";
+  const tile=(l,v,d)=>`<div class="card tile"><span class="kv">${l}</span><b>${v}</b><span class="kv">${d}</span></div>`;
+  const reports=`${fmtNum(all.usage_reports||0)} / ${fmtNum(all.responses||0)} 次响应有用量`;
   $("usage-summary").innerHTML=tile("网关总 Token",fmtNum(all.total_tokens),reports)+
     tile("输入 Token",fmtNum(all.input_tokens),"未缓存 "+fmtNum(all.uncached_tokens))+
-    tile("输出 Token",fmtNum(all.output_tokens),"其中推理 "+fmtNum(all.reasoning_tokens))+
+    tile("输出 Token",fmtNum(all.output_tokens),"推理 "+fmtNum(all.reasoning_tokens))+
     tile("缓存命中率",cachePct(all),"命中输入 "+fmtNum(all.cached_tokens));
-
-  const names={same:"同号续轮",switched:"换号后首轮",other:"无对照",hit:"有命中",miss:"零命中",unknown:"无有效缓存明细",
+  const names={same:"同号续轮",switched:"换号后首轮",other:"无对照",hit:"有命中",miss:"零命中",unknown:"无缓存明细",
     responses:"Responses HTTP",chat:"Chat HTTP",compact:"压缩",ws_full:"WS 全量",ws_delta:"WS 增量",codex:"Codex",siwc:"SIWC"};
-  const hints={accounts:"点击账号跳转到管理卡片",overall:"同一会话、同一模型的相邻完成响应。首次、无会话及独立压缩归入无对照。",
-    tiers:"请求 → 上游回报 · priority 为 Fast，default 为标准档",cache:"按每次响应是否读取缓存分组，缺报不算零命中。"};
-  $("usage-hint").textContent=hints[group]||"";
+  const hints={accounts:"点击账号查看管理详情",overall:"同一会话、同一模型的相邻完成响应",tiers:"请求 → 上游回报 · priority 为 Fast",cache:"按每次响应是否读取缓存分组"};
+  $("usage-hint")&&($("usage-hint").textContent=hints[group]||"");
   $("usage-label").textContent=$("usage-group").selectedOptions[0].text;
   const rows=[];
   if(group==="accounts"){
-    DATA.accounts.forEach((a,i)=>{
-      const name=esc(a.email||a.id),id=esc(a.id);
-      rows.push([`<a href="#account-${i}" title="${name} · ${id}">${name}</a><span class="kv">${id} · ${names[a.type]}</span>`,
-        usage.accounts[a.id]||{responses:0}]);
-    });
+    DATA.accounts.forEach((a,i)=>rows.push([`<span class="link" onclick="switchTab('accounts');selectAccount('${esc(a.id)}')">${esc(a.email||a.id)}</span><div class="mini">${esc(a.id)} · ${names[a.type]}</div>`,usage.accounts[a.id]||{responses:0}]));
     if(usage.overall.removed)rows.push(["已删除账号合计",usage.overall.removed]);
   }else{
     for(const [key,u] of Object.entries(usage[group])){
@@ -2103,196 +2261,106 @@ function renderUsage(){
       const [provider,req,actual]=key.split(":");
       let label=names[key]||key;
       if(group==="models")label=key==="other"?"其他模型":key;
-      if(group==="channels")label=names[provider]+" · "+names[req];
-      if(group==="tiers")label=names[provider]+" · "+(req==="none"?"未指定":req)+" → "+(actual==="none"?"未回报":actual);
+      if(group==="channels")label=(names[provider]||provider)+" · "+(names[req]||req);
+      if(group==="tiers")label=(names[provider]||provider)+" · "+(req==="none"?"未指定":req)+" → "+(actual==="none"?"未回报":actual);
       rows.push([esc(label),u]);
     }
   }
   rows.sort((a,b)=>(b[1][sort]??-1)-(a[1][sort]??-1));
-  function row(label,u){
+  const row=(label,u)=>{
     const bar=Number.isFinite(u.cache_hit_percent)?`<div class="bar"><i style="width:${u.cache_hit_percent}%"></i></div>`:"";
-    return `<tr><td>${label}</td><td><b>${fmtNum(u.total_tokens)}</b></td><td>${fmtNum(u.input_tokens)}</td>
-      <td>${fmtNum(u.output_tokens)}</td><td>${fmtNum(u.reasoning_tokens)}</td><td>${cachePct(u)}${bar}</td>
-      <td>${fmtNum(u.cached_tokens)}</td><td>${fmtNum(u.uncached_tokens)}</td><td>${fmtNum(u.unreported_input_tokens)}</td>
-      <td>${fmtNum(u.cache_hits||0)} / ${fmtNum(u.cache_reports||0)}<div class="kv">${fmtNum(u.usage_reports||0)} / ${fmtNum(u.responses||0)}</div></td></tr>`;
-  }
-  $("usage-rows").innerHTML=row("网关合计",all)+rows.map(([label,u])=>row(label,u)).join("");
+    return `<tr><td>${label}</td><td style="text-align:right"><b>${fmtNum(u.total_tokens)}</b></td><td style="text-align:right">${fmtNum(u.input_tokens)}</td>
+      <td style="text-align:right">${fmtNum(u.output_tokens)}</td><td style="text-align:right">${fmtNum(u.reasoning_tokens)}</td>
+      <td style="text-align:right">${cachePct(u)}${bar}</td><td style="text-align:right">${fmtNum(u.cached_tokens)}</td>
+      <td style="text-align:right">${fmtNum(u.uncached_tokens)}</td><td style="text-align:right">${fmtNum(u.unreported_input_tokens)}</td>
+      <td style="text-align:right">${fmtNum(u.cache_hits||0)} / ${fmtNum(u.cache_reports||0)}<div class="mini">${fmtNum(u.usage_reports||0)} / ${fmtNum(u.responses||0)}</div></td></tr>`;
+  };
+  $("usage-rows").innerHTML=row("网关合计",all)+rows.map(([l,u])=>row(l,u)).join("");
 }
 for(const id of ["usage-window","usage-group","usage-sort"])$(id).addEventListener("change",renderUsage);
-let nextPoolUpdate=Infinity;
 function renderPool(){
   if(!DATA)return;
   const t=Date.now()/1000+OFF,interval=DATA.quota_interval;
-  nextPoolUpdate=Infinity;
   const rows=DATA.accounts.map((a,i)=>{
     const q=a.quota,s=q?.summary,checked=q?.checked_at,expires=checked+2*interval;
     const source=Object.entries(q?.sources||{}).find(([url])=>url.endsWith("/wham/usage"))?.[1];
     const failed=source&&source.status!==200;
     const stale=!(Number.isFinite(checked)&&checked>0&&expires>t);
-    const row={a,i,usage:DATA.usage_5h.accounts[a.id],checked,failed,
-      note:failed?"探测失败"+(source.status?" "+source.status:""):!s?(a.type==="codex"&&!checked?"未探测":"未提供"):stale?"快照过期":""};
+    const row={a,i,usage:DATA.usage_5h.accounts[a.id],checked,failed,note:failed?"探测失败"+(source.status?" "+source.status:""):!s?(a.type==="codex"&&!checked?"未探测":"未提供"):stale?"快照过期":""};
     if(row.note)return row;
-    nextPoolUpdate=Math.min(nextPoolUpdate,expires);
-    // Some plans supply a weekly primary window and no secondary window.
     for(const [w,seconds] of [[s.primary,18000],[s.secondary,604800]]){
-      if(!w)continue;
-      const duration=w.window_seconds??seconds,key=duration===18000?"short":duration===604800?"week":null;
+      if(!w)continue;const dur=w.window_seconds??seconds,key=dur===18000?"short":dur===604800?"week":null;
       if(!key||!Number.isFinite(w.used_percent)||w.used_percent<0||w.used_percent>100)continue;
       const reset=Number.isFinite(w.reset_at)&&w.reset_at>0?w.reset_at:0;
       if(reset&&reset<=t){row[key]={expired:true};continue;}
-      if(reset){nextPoolUpdate=Math.min(nextPoolUpdate,reset);row.reset=Math.min(row.reset??Infinity,reset);}
       row[key]={used:w.used_percent,reset};
     }
     return row;
   });
-  function tile(label,key){
-    const values=rows.map(r=>r[key]?.used).filter(Number.isFinite),n=values.length;
-    const avg=n?values.reduce((s,v)=>s+v,0)/n:null;
-    return `<div class="card tile"><span class="kv">${label} · 平均已用 / 额度</span><b>${n?pct(avg)+" / 100%":"—"}</b>
-      <span class="kv">${n} 个有数据 · ${values.filter(v=>v===100).length} 个已用 100%</span></div>`;
-  }
+  const tile=(label,key)=>{
+    const v=rows.map(r=>r[key]?.used).filter(Number.isFinite),n=v.length,avg=n?v.reduce((s,x)=>s+x,0)/n:null;
+    return `<div class="card tile"><span class="kv">${label} · 平均已用 / 额度</span><b>${n?pct(avg)+" / 100%":"—"}</b><span class="kv">${n} 个有数据 · ${v.filter(x=>x===100).length} 个已满</span></div>`;
+  };
   const known=rows.filter(r=>Number.isFinite(r.short?.used)||Number.isFinite(r.week?.used)).length;
   $("quota-summary").innerHTML=tile("5 小时","short")+tile("7 天","week")+
-    `<div class="card tile"><span class="kv">有效额度快照 / 全部账号</span><b>${known} / ${rows.length}</b>
-    <span class="kv">${rows.filter(r=>r.failed).length} 个探测失败 · ${rows.length-known} 个无有效快照（含失败）</span></div>`;
-  $("quota-note").textContent=`上游只报告百分比，每个窗口按 100% 展示。均值按有数据的账号等权计算（含冷却和停用），不是共享额度。Codex 每 ${fmtDur(interval)} 探测；已重置或超过两次探测间隔的快照不计入。SIWC 未提供时显示 —。`;
+    `<div class="card tile"><span class="kv">有效额度快照 / 全部账号</span><b>${known} / ${rows.length}</b><span class="kv">${rows.filter(r=>r.failed).length} 个探测失败</span></div>`;
+  $("quota-note").textContent=`上游只报告百分比，每个窗口按 100% 展示。均值按有数据的账号等权计算（含冷却和停用），不是共享额度。Codex 每 ${fmtDur(interval)} 探测；SIWC 未提供时显示 —。`;
   const sort=$("pool-sort").value;
   const score=r=>sort==="reset"?(r.reset??Infinity):sort==="uncached"?-(r.usage?.uncached_tokens??-1):(r[sort]?.used??Infinity);
-  rows.sort((x,y)=>score(x)-score(y)||Number(!!y.failed)-Number(!!x.failed)||x.i-y.i);
-  function cell(w){
+  rows.sort((x,y)=>score(x)-score(y));
+  const cell=w=>{
     if(!w)return '<span class="kv">—</span>';
     if(w.expired)return '<span class="kv">已重置 · 待更新</span>';
     const cls=w.used>=90?"hot":w.used>=60?"warn":"";
-    return `<div class="meter"><b>${pct(w.used)} <span class="kv">/ 100%</span></b><div class="bar"><i class="${cls}" style="width:${w.used}%"></i></div></div>
-      <div class="kv" title="${fmtTime(w.reset)}" data-reset="${w.reset}"></div>`;
-  }
-  $("pool-rows").innerHTML=rows.map(({a,i,usage,short,week,checked,failed,note})=>{
-    const s=a.quota?.summary;
-    const allowed=s?.allowed===true&&!s.limit_reached&&(short?.used===100||week?.used===100);
-    return `<tr data-account="${esc(a.id)}"><td><a href="#account-${i}" title="${esc(a.email||a.id)}">${esc(a.email||a.id)}</a>
-      <span class="kv">${esc(a.id)} · ${a.type==="codex"?"Codex":"SIWC"} ${esc(s?.plan||a.plan)}</span></td>
-      <td>${cell(short)}</td><td>${cell(week)}</td><td><span class="badge" data-status="${i}" data-failed="${!!failed}" data-allowed="${allowed}"></span></td>
-      <td>${esc(note?"—":s?.credits_balance??"—")}</td><td>${cachePct(usage)}<div class="kv">${fmtNum(usage?.uncached_tokens)}</div></td>
-      <td><span class="${failed?"err":"kv"}" title="${fmtTime(checked)}">${esc(note||fmtTime(checked))}</span>
-      <button class="ghost" data-act="quota"${BUSY.has(a.id)?" disabled":""}>刷新</button></td></tr>`;
+    return `<div><b>${pct(w.used)} <span class="kv">/ 100%</span></b></div><div class="bar"><i class="${cls}" style="width:${w.used}%"></i></div><div class="mini">${w.reset?fmtReset(w.reset-t):"重置未知"}</div>`;
+  };
+  $("pool-rows").innerHTML=rows.map(({a,i,usage,short,week,note})=>{
+    const s=a.quota?.summary,credits=s?.credits_balance??"—";
+    return `<tr data-id="${esc(a.id)}"><td>${esc(a.email||a.id)}<div class="mini">${esc(a.id)} · ${a.type==="codex"?"Codex":"SIWC"}</div></td>
+      <td>${cell(short)}</td><td>${cell(week)}</td><td><span class="badge ${statusOf(a,t)[0]}">${statusOf(a,t)[1]}</span></td>
+      <td>${esc(note?"—":credits)}</td><td style="text-align:right">${cachePct(usage)}<div class="mini">${fmtNum(usage?.uncached_tokens)}</div></td>
+      <td><span class="${note?"msg bad":"kv"}">${esc(note||fmtTime(a.quota?.checked_at))}</span></td></tr>`;
   }).join("")||'<tr><td colspan="7" class="kv">暂无账号</td></tr>';
 }
-$("pool-sort").addEventListener("change",()=>{renderPool();tick();});
-function renderQuota(a,open){
-  const q=a.quota,s=q?.summary,headers=a.rate_limits?.headers;
-  const viaProbe=q?.available||s||(a.type==="codex"&&q?.sources),viaHeaders=headers&&Object.keys(headers).length;
-  if(!viaProbe&&!viaHeaders)return `<p class="quota kv">上游未提供额度${q?.checked_at?" · 已探测 "+fmtTime(q.checked_at):""}</p>`;
-  const data=viaProbe?q.sources:headers;
-  if(!s)return `<details class="quota kv"${open?" open":""}><summary>查看上游探测数据</summary><pre>${esc(JSON.stringify(data,null,2))}</pre>${viaProbe?"探测于 "+fmtTime(q.checked_at):"上游响应头 · "+fmtTime(a.rate_limits.at)}</details>`;
-  const chips=[`<span class="chip">${esc(s.plan||a.plan||"套餐未知")}</span>`,
-    s.limit_reached?`<span class="chip hot">已达上限</span>`:"",
-    `<span class="chip">credits ${esc(s.credits_balance??"—")}</span>`];
-  if(s.allowed===false)chips.push(`<span class="chip hot">上游禁用</span>`);
-  if(s.spend_reached)chips.push(`<span class="chip hot">消费上限</span>`);
-  if(s.reset_credits)chips.push(`<span class="chip">重置卡 ${esc(s.reset_credits)}</span>`);
-  const models=(s.models||[]).map(m=>`<span class="chip ${m.available?"ok":"hot"}"${m.available_at?` title="可用起 ${fmtTime(m.available_at)}"`:""}>${esc(m.id)}${m.available?"":" · 不可用"}</span>`).join("");
-  const p=s.profile;
-  const prof=p?`<p class="kv profline">${esc(p.name||"—")} · ${esc(p.country||"")}${p.region?" / "+esc(p.region):""} · 注册 ${fmtTime(p.created)}${p.phone?" · "+esc(p.phone):""}${p.email_domain_type?" · 邮箱 "+esc(p.email_domain_type):""}</p>`:"";
-  return `<div class="quota">
-    <div class="chips">${chips.join("")}</div>
-    ${models?`<div class="chips">${models}</div>`:""}
-    ${prof}
-    <details class="kv raw"${open?" open":""}><summary>原始上游数据</summary><pre>${esc(JSON.stringify(data,null,2))}</pre></details>
-    <p class="kv">探测于 ${fmtTime(q.checked_at)}${viaHeaders?" · 另有响应头限额":""}</p></div>`;
-}
+$("pool-sort").addEventListener("change",renderPool);
 function render(d){
-  DATA=d;const codex=d.accounts.filter(a=>a.type==="codex").length;
-  const open=new Set([...$("accounts").querySelectorAll("details[open]")].map(el=>el.closest(".account").dataset.account));
-  $("meta").textContent=`${d.bind} · 更新于 ${fmtTime(d.time)} · 待完成授权 ${d.pending_logins}`;
-  $("overview").innerHTML=`<div class="card tile"><b id="ready-count"></b><span class="kv">可用账号 / 总数</span></div>
-    <div class="card tile"><b>${codex}</b><span class="kv">Codex OAuth · SIWC ${d.accounts.length-codex}</span></div>
-    <div class="card tile"><b>${d.models.length}</b><span class="kv">模型目录</span></div>`;
-  $("dashboard").hidden=false;renderPool();renderUsage();
-  $("accounts").innerHTML=d.accounts.map((a,i)=>{
-    const type=a.type==="codex"?"codex":"siwc", disabled=a.status==="disabled", busy=BUSY.has(a.id)?" disabled":"";
-    const source={upstream:"上游缓存",siwc:"复用 SIWC",fallback:"内置保底"}[a.models_source];
-    return `<article id="account-${i}" class="card account stack" data-account="${esc(a.id)}" data-type="${type}">
-      <div class="row"><div class="identity grow"><h3>${esc(a.email||"邮箱未提供")}</h3><p class="kv mono">${esc(a.id)}</p></div>
-        <span class="badge ${type}">${type==="codex"?"Codex":"SIWC"}</span>
-        <span class="badge ${a.plan?"plan":""}" title="套餐">${esc(a.plan||"套餐未提供")}</span>
-        <span data-health class="badge"></span></div>
-      <dl class="facts"><dt>Account ID</dt><dd class="mono">${esc(a.account_id||"未提供")}</dd>
-        <dt>Token 到期</dt><dd><b data-exp title="${fmtTime(a.expires_at)}"></b></dd>
-        <dt>最近续期</dt><dd>${fmtTime(a.last_refresh)}</dd>
-        <dt>模型目录</dt><dd>${fmtNum(a.models_count)}${source?" · "+source:""}</dd></dl>
-      <div class="stats kv" title="活跃：近 5 分钟使用或仍在推理。同一会话在本账号内去重。"><div><b>${fmtNum(a.active_sessions)}</b>活跃会话</div><div><b>${fmtNum(a.bound_sessions)}</b>绑定合计</div><div><b>${fmtNum(a.in_flight)}</b>推理中</div></div>
-      <div class="stats kv"><div><b>${fmtNum(a.requests)}</b>请求</div><div><b>${fmtNum(a.successes)}</b>成功</div><div><b>${fmtNum(a.failures)}</b>失败</div></div>
-      ${a.last_error?`<p class="err">最近错误：${esc(a.last_error)}</p>`:""}
-      <div class="row"><button data-act="refresh"${busy}>强制续期</button>
-        <button class="ghost" data-act="toggle"${busy}>${disabled?"启用":"禁用"}</button>
-        <button class="ghost" data-act="quota"${busy}>刷新额度</button>
-        <button class="ghost" data-act="relogin"${busy}>重新登录</button>
-        <button class="danger" data-act="remove"${busy}>删除</button></div>
-      ${renderQuota(a,open.has(a.id))}</article>`;
-  }).join("")||'<p class="card kv">暂无账号，请在下方添加。</p>';
+  DATA=d;
+  const t=Date.now()/1000+OFF;
+  const codex=d.accounts.filter(a=>a.type==="codex").length;
+  const ready=d.accounts.filter(a=>statusOf(a,t)[0]==="ok").length;
+  $("meta").textContent="http://127.0.0.1:8318 · Codex 经由该网关调用网页版模型";
+  $("servicePill").title=`更新于 ${fmtTime(d.time)} · 待完成授权 ${d.pending_logins}`;
+  if(SELECTED&&!d.accounts.some(a=>a.id===SELECTED))SELECTED=null;
+  if(!SELECTED){const first=d.accounts.find(a=>statusOf(a,t)[0]==="ok")||d.accounts[0];if(first)SELECTED=first.id;}
+  const cur=d.accounts.find(a=>a.id===SELECTED);
+  $("curPill").textContent="当前账号："+(cur?(cur.email||cur.id):"自动轮换");
+  const online=$("servicePill");online.textContent="服务：在线";online.className="pill on";
+  $("overview").innerHTML=`<div class="card tile"><span class="kv">可用账号 / 总数</span><b>${ready} / ${d.accounts.length}</b></div>
+    <div class="card tile"><span class="kv">Codex OAuth / SIWC</span><b>${codex} / ${d.accounts.length-codex}</b></div>`;
+  renderAccountTable();renderDetail();renderPool();renderUsage();
+  $("events").innerHTML=(d.events||[]).map(e=>`<div>${fmtTime(e.ts)} · <b>${esc(e.kind)}</b> · ${esc(e.acct||"")} ${esc(e.email||"")} · ${esc(e.msg||"")}</div>`).join("")||"暂无事件。";
   $("modelrows").innerHTML=d.models.map(m=>`<tr><td class="mono">${esc(m.id)}</td><td>${esc(m.display_name||"—")}</td>
     <td>${fmtNum(m.context_window)}</td><td>${fmtNum(m.max_context_window)}</td>
     <td>${esc((m.supported_reasoning_levels||[]).map(x=>x.effort).join(" / ")||"—")}</td>
     <td>${esc((m.available_in_plans||[]).join(", ")||"—")}</td></tr>`).join("")||'<tr><td colspan="6" class="kv">暂无模型缓存。</td></tr>';
-  $("events").innerHTML=(d.events||[]).map(e=>`<div>${fmtTime(e.ts)} · <b>${esc(e.kind)}</b> · ${esc(e.acct||"")} ${esc(e.email||"")} · ${esc(e.msg||"")}</div>`).join("")||"暂无事件。";
-  $("proxyinfo").innerHTML=`配置地址 <code>${esc(d.proxy)}</code> · 可选 HTTP CONNECT 代理（需单独启动）；HTTPS 端到端加密。`;
   tick();
 }
 function tick(){
   if(!DATA)return;
-  const t=Date.now()/1000+OFF;let ready=0;
-  if(t>=nextPoolUpdate)renderPool();
-  const statuses=[];
-  $("accounts").querySelectorAll(".account").forEach((card,i)=>{
-    const a=DATA.accounts[i],ttl=a.expires_at-t,cool=a.cooldown_until-t;
-    const [cls,label]=a.status==="disabled"?["","已停用"]:a.status==="relogin"?["relogin","待重登"]:cool>0?["cool","冷却 "+fmtDur(cool)]:ttl<=0?["expired","Token 已过期"]:["ok","健康"];
-    if(cls==="ok")ready++;
-    const status=card.querySelector("[data-health]");status.className="badge "+cls;status.textContent=label;
-    statuses.push([cls,cls==="cool"?"冷却中":label]);
-    card.querySelector("[data-exp]").textContent=ttl>0?fmtDur(ttl):"已过期";
-  });
-  $("pool-rows").querySelectorAll("[data-status]").forEach(el=>{
-    const [cls,label]=statuses[+el.dataset.status];
-    const unknown=cls==="ok"&&el.dataset.failed==="true";
-    el.className="badge "+(unknown?"cool":cls);
-    el.textContent=unknown?"探测异常":cls==="ok"&&el.dataset.allowed==="true"?"仍允许使用":label;
-  });
-  $("pool-rows").querySelectorAll("[data-reset]").forEach(el=>{
-    const r=+el.dataset.reset;el.textContent=r?fmtReset(r-t):"重置时间未知";
-  });
-  $("ready-count").textContent=`${ready} / ${DATA.accounts.length}`;
+  const t=Date.now()/1000+OFF;
+  renderAccountTable();
 }
-async function accountAction(e){
-  const btn=e.target.closest("button[data-act]");if(!btn)return;
-  const card=btn.closest("[data-account]"),id=card.dataset.account,kind=btn.dataset.act;
-  const a=DATA?.accounts.find(x=>x.id===id);if(!a||BUSY.has(id))return;
-  if(kind==="remove"&&!confirm("确认删除账号 "+id+"？凭证将从网关删除。"))return;
-  if(kind==="relogin"&&!confirm("确认重新登录 "+id+"？将自动跑浏览器授权并原地替换 token。"))return;
-  BUSY.add(id);card.querySelectorAll("button").forEach(b=>b.disabled=true);
-  try{
-    const enabled=a.status==="disabled", path=kind==="quota"?"/admin/quota":"/accounts/"+kind;
-    const r=await api(path,"POST",kind==="toggle"?{id,enabled}:{id});
-    if(kind==="refresh")msg(id+(r.ok?" 续期成功":" 续期失败："+(r.account?.last_error||"请查看状态")),r.ok);
-    if(kind==="toggle")msg(id+(enabled?" 已启用":" 已禁用"),true);
-    if(kind==="quota")msg(id+" · "+(r.quota?.available?"已获取上游数据":"未获取到额度，请查看探测状态"),r.quota?.available);
-    if(kind==="remove")msg(id+" 已删除",true);
-    if(kind==="relogin")msg(id+" 已加入重登队列（后台自动执行，见事件面板）",true);
-  }catch(e){msg(e.message,false);}finally{BUSY.delete(id);if(DATA)render(DATA);load();}
-}
-$("accounts").addEventListener("click",accountAction);
-$("pool-rows").addEventListener("click",accountAction);
 function setLoginType(){
   const codex=$("acct-type").value==="codex",host=codex?"localhost":"127.0.0.1";
   $("loginhint").textContent=`在本机浏览器完成授权后，复制跳到 ${host}:1455 的完整地址；回调页打不开也可以复制。`;
-  $("cburl").placeholder=`② 粘贴完整回调 URL：http://${host}:1455/auth/callback?code=…&state=…`+(codex?"":"&client_id=oaiapp_…");
-  $("cburl").value="";$("aurl").value="";$("open-auth").removeAttribute("href");$("authurl").hidden=true;
+  $("cburl").placeholder=`粘贴完整回调 URL：http://${host}:1455/auth/callback?code=…&state=…`+(codex?"":"&client_id=oaiapp_…");
+  $("cburl").value="";$("aurl").value="";$("open-auth").removeAttribute("href");$("authurl").style.display="none";
   msg("",true,"loginmsg");
 }
 async function loginNew(){
   const type=$("acct-type").value,key=KEY,btn=$("login-new");btn.disabled=true;
-  try{
-    const r=await api("/login/new?type="+type);if($("acct-type").value!==type||KEY!==key)return;
-    $("aurl").value=r.authorize_url;$("open-auth").href=r.authorize_url;$("authurl").hidden=false;
+  try{const r=await api("/login/new?type="+type);if($("acct-type").value!==type||KEY!==key)return;
+    $("aurl").value=r.authorize_url;$("open-auth").href=r.authorize_url;$("authurl").style.display="block";
     msg("授权链接已生成（15 分钟内有效）",true,"loginmsg");load();
   }catch(e){msg(e.message,false,"loginmsg");}finally{btn.disabled=false;}
 }
@@ -2305,17 +2373,17 @@ async function loginSubmit(){
   const u=$("cburl").value.trim(),btn=$("login-submit");
   if(!u){msg("请粘贴回调 URL",false,"loginmsg");return;}
   btn.disabled=true;
-  try{
-    const r=await api("/login/submit","POST",{callback_url:u});setLoginType();
+  try{const r=await api("/login/submit","POST",{callback_url:u});setLoginType();
     msg("✓ 入库成功："+r.account.id+"（"+(r.account.email||"邮箱未提供")+"）",true,"loginmsg");load();
   }catch(e){msg(e.message,false,"loginmsg");}finally{btn.disabled=false;}
 }
-setInterval(tick,1000);
+setInterval(()=>{if(DATA)renderAccountTable();},1000);
 setInterval(()=>{if($("auto").checked&&KEY)load();},10000);
 setLoginType();load();
 </script>
 </body>
 </html>
+
 """
 
 
