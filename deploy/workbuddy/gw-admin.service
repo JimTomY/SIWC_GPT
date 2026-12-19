@@ -1,0 +1,11 @@
+[Unit]
+Description=SIWC Gateway Admin Web (33213)
+After=network.target siwc-gateway.service
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/python3.11 /opt/gw-panel/admin_server.py
+Restart=on-failure
+RestartSec=3
+[Install]
+WantedBy=multi-user.target
