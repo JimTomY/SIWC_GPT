@@ -9,6 +9,7 @@ HTTP endpoints (all require "Authorization: Bearer <api_key>" or ?key=<api_key>,
 except /health and the / admin page HTML itself):
   GET  /                      web admin UI (single page, key entered in browser)
   GET  /admin/status          rich status for admin UI (accounts/quota/token usage/models)
+  POST /accounts/switch       {"id": "acct1"} or {"id": null} for auto (manual pin)
   POST /accounts/toggle       {"id": "acct1", "enabled": true|false}
   POST /admin/quota           {"id": "acct1"} best-effort upstream quota probe
   GET  /v1/models             aggregated per-account model catalog
@@ -152,6 +153,7 @@ def load_state():
         st = {}
     st.setdefault("api_key", "sk-siwc-" + secrets.token_urlsafe(32))
     st.setdefault("rr_index", 0)  # Legacy key; now the preferred starting account.
+    st.setdefault("preferred_account", None)  # Manual "switch to this account" pin.
     st.setdefault("accounts", [])
     st.setdefault("pending_logins", {})
     st.setdefault("events", [])
@@ -671,9 +673,11 @@ class SessionRoutes:
                 pinned = candidate.account_id
 
         def rank(a):
-            # Keep a healthy pin (even SIWC). Only new placements compete for idle accounts.
+            # Manual preferred account first, then a healthy session pin.
             load = loads[a["id"]]
-            return (a["id"] != pinned, a["type"] != "codex", load.in_flight, len(load.active),
+            pref = STATE.get("preferred_account")
+            return (a["id"] != pref if pref else a["id"] != pinned,
+                    a["id"] != pinned, a["type"] != "codex", load.in_flight, len(load.active),
                     quota_pressure(a, stamp), load.last_used)
 
         pool.sort(key=rank)
@@ -1365,8 +1369,13 @@ def account_order(session, model=None):
                            "no_accounts")
         if session is not None:
             return ROUTES.order(session, full, model)
-        # No session hint: retain the legacy Codex-first, sticky-within-type policy.
-        anchor = full[STATE.get("rr_index", 0) % len(full)]
+        # Manual pin wins as the starting account when available.
+        pref = STATE.get("preferred_account")
+        if pref:
+            anchor = next((a for a in full if a["id"] == pref),
+                          full[STATE.get("rr_index", 0) % len(full)])
+        else:
+            anchor = full[STATE.get("rr_index", 0) % len(full)]
         order = []
         for kind in ("codex", "siwc"):
             group = [a for a in full if a["type"] == kind]
@@ -1982,6 +1991,7 @@ td.email,th.email{max-width:250px;overflow:hidden;text-overflow:ellipsis}
     <button class="ghost" onclick="load()">刷新列表</button>
     <button onclick="openAdd()">新增账号…</button>
     <button class="ghost" id="btnSwitch" onclick="batchAction('switch')">切换到此账号</button>
+    <button class="ghost" id="btnAuto" onclick="switchAuto()">恢复自动</button>
     <button class="ghost" id="btnTest" onclick="batchAction('test')">测试选中</button>
     <button class="ghost" id="btnTestAll" onclick="batchAction('testall')">全部测试</button>
     <button class="danger" id="btnRemove" onclick="batchAction('remove')">删除账号</button>
@@ -2152,7 +2162,7 @@ function renderAccountTable(){
     const err=a.last_error?`<span class="errcell" title="${esc(a.last_error)}">${esc(a.last_error)}</span>`:'<span class="kv">—</span>';
     const cur=SELECTED===a.id?"cur":"";
     return `<tr class="${cur}" data-id="${esc(a.id)}" onclick="selectAccount('${esc(a.id)}')">
-      <td>${SELECTED===a.id?'<span style="color:var(--blue)">● 在用</span>':'<span class="kv">—</span>'}</td>
+      <td>${DATA.preferred_account===a.id?'<span style="color:var(--green)">★ 首选</span>':(SELECTED===a.id?'<span style="color:var(--blue)">● 选中</span>':'<span class="kv">—</span>')}</td>
       <td class="mono">${esc(a.id)}</td>
       <td class="email" title="${esc(a.email||"")}">${esc(a.email||"邮箱未提供")}</td>
       <td><span class="badge ${cls}">${label}</span> <span class="badge ${a.type==="codex"?"codex":"siwc"}">${a.type==="codex"?"Codex":"SIWC"}</span></td>
@@ -2213,9 +2223,16 @@ async function detailAction(e){
   }catch(e){msg(e.message,false);}finally{BUSY.delete(id);load();}
 }
 $("accountDetail").addEventListener("click",detailAction);
+async function switchAuto(){
+  try{await api("/accounts/switch","POST",{id:null});msg("已恢复自动轮转",true);}catch(e){msg(e.message,false);}load();
+}
 async function batchAction(kind){
   if(!SELECTED&&kind!=="testall"){msg("请先勾选一个账号",false);return;}
-  if(kind==="switch"){msg("当前账号由网关自动轮换与会话绑定决定，无手动锁定接口；可用「禁用其它账号」实现固定使用。",false);return;}
+  if(kind==="switch"){
+    try{const r=await api("/accounts/switch","POST",{id:SELECTED});
+      msg("已切换到 "+SELECTED+(r.preferred_account?"（优先使用，不可用时自动回退）":""),true);
+    }catch(e){msg(e.message,false);}load();return;
+  }
   const targets=kind==="testall"?DATA.accounts.map(a=>a.id):[SELECTED];
   if(kind==="remove"&&!confirm("确认删除账号 "+SELECTED+"？凭证将从网关删除。"))return;
   for(const id of targets){
@@ -2525,6 +2542,18 @@ class Handler(BaseHTTPRequestHandler):
                 log.info("account %s %s via API", a["id"],
                          "enabled" if enabled else "disabled")
                 self._send(200, {"ok": True, "account": acct_summary(a)})
+            elif path == "/accounts/switch":
+                aid = body.get("id")
+                if aid is not None:
+                    find_account(aid)  # validate existence
+                with LOCK:
+                    STATE["preferred_account"] = aid
+                    if aid:
+                        # Drop session bindings so the pin takes effect on next turn.
+                        ROUTES.bindings.clear()
+                    save_state()
+                log.info("preferred account set to %s", aid or "auto")
+                self._send(200, {"ok": True, "preferred_account": aid})
             elif path == "/accounts/relogin":
                 a = find_account(body.get("id"))
                 enqueue_relogin(a, "manual", force=True)
@@ -2775,6 +2804,7 @@ def admin_status():
             "service": "siwc-gateway", "bind": f"{BIND_HOST}:{PORT}",
             "proxy": f"{PROXY_HOST}:{PROXY_PORT}", "time": now(),
             "pending_logins": len(STATE.get("pending_logins", {})),
+            "preferred_account": STATE.get("preferred_account"),
             "quota_interval": QUOTA_EVERY,
             "usage_5h": ROUTES.usage.snapshot(),
             "usage_total": ROUTES.usage.snapshot(cumulative=True),
