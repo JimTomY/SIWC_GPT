@@ -1867,7 +1867,7 @@ ADMIN_HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Breezy 账号管理器</title>
+<title>SIWC账号管理器</title>
 <style>
 :root{color-scheme:dark;--bg:#0f1115;--surface:#171a21;--surface2:#1d212b;--line:#2a2f3b;--ink:#e8ebf2;--muted:#8b93a5;--blue:#5b8def;--blue2:#7aa2ff;--green:#4fd18b;--amber:#f0b64b;--red:#ef6b73;--row:#1b202b}
 *{box-sizing:border-box}
@@ -1950,7 +1950,7 @@ td.email,th.email{max-width:250px;overflow:hidden;text-overflow:ellipsis}
 <body>
 <div class="top">
   <div>
-    <h1>Breezy 账号管理器</h1>
+    <h1>SIWC账号管理器</h1>
     <div class="title-sub" id="meta">http://127.0.0.1:8318 · Codex 经由该网关调用网页版模型</div>
   </div>
   <div class="top-right">
