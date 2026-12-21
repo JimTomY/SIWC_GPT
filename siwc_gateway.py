@@ -46,6 +46,7 @@ import os
 import queue
 import re
 import secrets
+import shutil
 import shlex
 import subprocess
 import sys
@@ -96,6 +97,10 @@ TOKEN_FIELDS = ("access_token", "refresh_token", "id_token", "scope", "expires_i
 REFRESH_MARGIN = 300              # refresh access_token 5 min before expiry
 REFRESH_CHECK_EVERY = 60          # background sweep interval (s)
 MODEL_CACHE_TTL = 600             # re-fetch model catalog after 10 min
+# SIWC account models are restricted to this allowlist (opencode/* free models are separate).
+SIWC_MODEL_ALLOWLIST = {s.strip() for s in
+                        (os.getenv("SIWC_MODEL_ALLOWLIST") or "gpt-6.3-astra").split(",")
+                        if s.strip()}
 # upstream catalog entries carry huge blobs (model_messages/base_instructions);
 # keep only what the gateway needs to serve /v1/models and reports
 MODEL_FLAGS = ("supports_reasoning_summaries", "supports_verbosity", "supports_parallel_tool_calls",
@@ -120,6 +125,27 @@ RELOGIN_WORKDIR = os.getenv("SIWC_RELOGIN_WORKDIR") or "~/siwc-automation"
 QUOTA_EVERY = int(os.getenv("SIWC_QUOTA_INTERVAL") or 600)
 RELOGIN_QUEUE = queue.Queue()
 UPSTREAM_TIMEOUT = 300            # per-socket-read timeout for inference
+
+# --- OpenCode CLI free-model bridge (via official CLI, bypasses zen 429 gate) ---
+OPENCODE_MODEL_PREFIX = "opencode/"          # model names with this prefix route to local opencode CLI
+OPENCODE_BIN = os.getenv("SIWC_OPENCODE_BIN") or shutil.which("opencode") or "opencode"
+OPENCODE_TIMEOUT = int(os.getenv("SIWC_OPENCODE_TIMEOUT") or 180)
+OPENCODE_CATALOG_TTL = 300  # refresh dynamic free-model list every 5 min
+_OPENCODE_CATALOG = {"at": 0, "models": []}
+OPENCODE_DIR = os.getenv("SIWC_OPENCODE_DIR") or "/root"
+# Passive model health + periodic probes for opencode free models.
+MODEL_HEALTH_PATH = os.path.join(BASE_DIR, "model_health.json")
+MONITOR_INTERVAL = max(60, int(os.getenv("SIWC_MONITOR_INTERVAL") or "1800"))
+MONITOR_PROBE_TIMEOUT = max(5, int(os.getenv("SIWC_MONITOR_PROBE_TIMEOUT") or "25"))
+MONITOR_PROBE_ENABLED = os.getenv("SIWC_MONITOR_PROBE", "1").lower() not in ("0", "false", "no", "off")
+MODEL_HEALTH = {}
+MONITOR_PROBING = set()
+OPENCODE_FREE_MODELS = (
+    "big-pickle", "deepseek-v4.1-flash-free", "glm-5.3-flash-free",
+    "mimo-v2.6-flash-free", "nemotron-3.5-lightning-free", "nemotron-3.5-super-vl-free",
+    "beam-free", "flint-40b-free", "hy4-flash-free", "iceman-free",
+    "inkling-2-small-free", "longcat-2.5-free",
+)
 
 # Keep existing HTTP-only installations dependency-free and fail closed on explicit opt-in.
 WS = None
@@ -175,6 +201,64 @@ def write_json(path, data, *, indent=None):
 
 def save_state():
     write_json(CRED_PATH, STATE, indent=1)
+
+
+def _quota_error_text(text):
+    t = str(text or "")
+    return bool(quota_cooldown(t) or re.search(
+        r"(?:\b429\b|rate.?limit|too many requests|usage.?limit|quota|insufficient|credits|额度|限流)",
+        t, re.I))
+
+
+def note_model_result(model, ok, error="", *, duration=None, source="request"):
+    """Record the latest model-level outcome for the monitor panel."""
+    if not isinstance(model, str) or not 0 < len(model) <= 256:
+        return
+    ts = now()
+    with LOCK:
+        h = MODEL_HEALTH.setdefault(model, {})
+        h["last_checked_at"] = ts
+        h["last_source"] = source
+        if isinstance(duration, (int, float)) and duration >= 0:
+            h["last_duration"] = round(float(duration), 2)
+        if ok:
+            h["last_ok_at"] = ts
+            h["last_error"] = ""
+            h["last_failure_kind"] = ""
+            h["consecutive_failures"] = 0
+            h["ok_count"] = int(h.get("ok_count") or 0) + 1
+        else:
+            msg = str(error or "unknown error")[:300]
+            h["last_fail_at"] = ts
+            h["last_error"] = msg
+            h["last_failure_kind"] = "timeout" if re.search(r"timeout|timed out", msg, re.I) else (
+                "quota" if _quota_error_text(msg) else "error")
+            h["consecutive_failures"] = int(h.get("consecutive_failures") or 0) + 1
+            h["fail_count"] = int(h.get("fail_count") or 0) + 1
+        if len(MODEL_HEALTH) > 256:
+            for k in sorted(MODEL_HEALTH, key=lambda x: MODEL_HEALTH[x].get("last_checked_at", 0))[:len(MODEL_HEALTH) - 256]:
+                MODEL_HEALTH.pop(k, None)
+        try:
+            write_json(MODEL_HEALTH_PATH, MODEL_HEALTH, indent=1)
+        except Exception as e:
+            log.warning("cannot save model health: %s", e)
+
+
+def load_model_health():
+    """Load last known model outcomes; a bad file is ignored, never fatal."""
+    try:
+        with open(MODEL_HEALTH_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            with LOCK:
+                MODEL_HEALTH.clear()
+                for k, v in data.items():
+                    if isinstance(k, str) and 0 < len(k) <= 256 and isinstance(v, dict):
+                        MODEL_HEALTH[k] = v
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log.warning("cannot load model health: %s", e)
 
 
 def setup_logging():
@@ -795,6 +879,7 @@ def note_success(a, session, model, path, response, requested_tier=None):
         ROUTES.usage.record(a, session, model, path, response, requested_tier, removed=removed)
         a["successes"] = a.get("successes", 0) + 1
         save_state()
+        note_model_result(model, True)
 
 
 def note_failure(a, cooldown_secs=0, err="", session=None):
@@ -1559,6 +1644,16 @@ def open_upstream(payload, session=None, *, compact=False):
     raise ApiError(502 if tried else 503, last_err, "upstream_error")
 
 
+def open_upstream_monitored(payload, session=None, *, compact=False):
+    model = payload.get("model")
+    t0 = now()
+    try:
+        return open_upstream(payload, session, compact=compact)
+    except ApiError as e:
+        note_model_result(model, False, f"HTTP {e.code}: {e.message}", duration=now() - t0)
+        raise
+
+
 def map_usage(u):
     counts = usage_counts(u)
     if not counts["usage_reports"]:
@@ -1869,6 +1964,194 @@ def stream_chat(handler, model, resp, include_usage, acct=None, session=None, ti
     handler.wfile.flush()
 
 
+# ---------------------------------------------------------------- opencode CLI bridge
+
+def is_opencode_model(model):
+    return isinstance(model, str) and model.startswith(OPENCODE_MODEL_PREFIX)
+
+
+def model_allowed(model):
+    """True when the model is a free opencode model or an allowlisted SIWC model."""
+    if is_opencode_model(model):
+        return True
+    return isinstance(model, str) and model in SIWC_MODEL_ALLOWLIST
+
+
+def opencode_prompt(messages):
+    """Flatten OpenAI messages into one text prompt piped to `opencode run`."""
+    lines = []
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role") or "user"
+        content = m.get("content")
+        if isinstance(content, list):
+            parts = []
+            for p in content:
+                if isinstance(p, dict):
+                    t = p.get("type")
+                    if t == "text":
+                        parts.append(p.get("text", ""))
+                    elif t == "image_url":
+                        parts.append("[image]")
+            text = "".join(parts)
+        elif isinstance(content, str):
+            text = content
+        else:
+            text = json.dumps(content, ensure_ascii=False) if content is not None else ""
+        label = {"system": "系统", "user": "用户", "assistant": "助手",
+                 "tool": "工具结果", "function": "工具结果"}.get(role, role)
+        lines.append(f"[{label}]\n{text}")
+    return "\n\n".join(lines)
+
+
+def opencode_usage(tokens):
+    """Map opencode step_finish tokens -> OpenAI usage dict (cache read -> cached_tokens)."""
+    if not isinstance(tokens, dict):
+        return None
+    inp = int(tokens.get("input") or 0)
+    out = int(tokens.get("output") or 0)
+    total = int(tokens.get("total") or (inp + out))
+    cache = tokens.get("cache") or {}
+    cached = int(cache.get("read") or 0)
+    u = {"prompt_tokens": inp, "completion_tokens": out, "total_tokens": total}
+    if cached:
+        u["prompt_tokens_details"] = {"cached_tokens": cached}
+    return u
+
+
+def opencode_events(model, prompt, timeout=None):
+    """Yield parsed JSON events from `opencode run --format json` with a hard timeout."""
+    timeout = timeout or OPENCODE_TIMEOUT
+    cmd = [OPENCODE_BIN, "run", "-m", model, "--format", "json"]
+    # The gateway service carries HTTPS_PROXY for SIWC/OpenAI. The opencode CLI
+    # free-model bridge uses its own provider and must not inherit that proxy,
+    # or requests hang until the watchdog kills them.
+    env = {k: v for k, v in os.environ.items()
+           if k.lower() not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")}
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True, cwd=OPENCODE_DIR,
+                            bufsize=1, env=env)
+    def watchdog():
+        time.sleep(timeout)
+        if proc.poll() is None:
+            log.warning("opencode bridge timeout, killing pid=%s", proc.pid)
+            proc.kill()
+    threading.Thread(target=watchdog, daemon=True).start()
+    try:
+        proc.stdin.write(prompt)
+        proc.stdin.close()
+        for line in proc.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                yield json.loads(line)
+            except json.JSONDecodeError:
+                continue
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+
+
+def aggregate_opencode_chat(model, messages, timeout=None, source="request"):
+    """Non-stream: collect all text events into one chat.completion."""
+    timeout = timeout or OPENCODE_TIMEOUT
+    t0 = now()
+    text_parts, usage, failed = [], None, False
+    try:
+        for ev in opencode_events(model, opencode_prompt(messages), timeout=timeout):
+            t = ev.get("type")
+            if t == "text":
+                d = (ev.get("part") or {}).get("text") or ""
+                if d:
+                    text_parts.append(d)
+            elif t == "step_finish":
+                part = ev.get("part") or {}
+                usage = opencode_usage(part.get("tokens"))
+                if part.get("reason") not in (None, "stop", "tool-use"):
+                    failed = True
+            elif t in ("error", "response.failed"):
+                failed = True
+        dur = now() - t0
+        if not text_parts or failed:
+            err = f"timeout after {timeout}s" if dur >= timeout - 1.5 else "opencode returned no text"
+            note_model_result(model, False, err, duration=dur, source=source)
+            raise ApiError(502, "opencode free model returned no text", "upstream_error")
+        out = {"id": "chatcmpl-" + uuid.uuid4().hex, "object": "chat.completion",
+               "created": int(now()), "model": model,
+               "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(text_parts)},
+                            "finish_reason": "stop"}]}
+        if usage:
+            out["usage"] = usage
+        note_model_result(model, True, duration=dur, source=source)
+        return out
+    except ApiError:
+        raise
+    except Exception as e:
+        note_model_result(model, False, f"{type(e).__name__}: {e}", duration=now() - t0, source=source)
+        raise
+
+
+def stream_opencode_chat(handler, model, messages, include_usage):
+    """Stream: translate opencode text events into OpenAI chat.completion.chunk SSE."""
+    cid = "chatcmpl-" + uuid.uuid4().hex
+    created = int(now())
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/event-stream")
+    handler.send_header("Cache-Control", "no-cache")
+    handler.send_header("Connection", "close")
+    handler.end_headers()
+    handler.close_connection = True
+
+    def chunk(delta, finish=None, usage=None):
+        c = {"id": cid, "object": "chat.completion.chunk", "created": created,
+             "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+        if usage is not None:
+            c["usage"] = usage
+        handler.sse_write(c)
+
+    chunk({"role": "assistant", "content": ""})
+    t0 = now()
+    text_parts, usage, failed = [], None, False
+    try:
+        for ev in opencode_events(model, opencode_prompt(messages)):
+            t = ev.get("type")
+            if t == "text":
+                d = (ev.get("part") or {}).get("text") or ""
+                if d:
+                    text_parts.append(d)
+                    chunk({"content": d})
+            elif t == "step_finish":
+                part = ev.get("part") or {}
+                usage = opencode_usage(part.get("tokens"))
+                if part.get("reason") not in (None, "stop", "tool-use"):
+                    failed = True
+            elif t in ("error", "response.failed"):
+                failed = True
+    except Exception as e:
+        log.error("opencode bridge error: %s", e)
+        failed = True
+    dur = now() - t0
+    finish = "error" if (failed or not text_parts) else "stop"
+    if finish == "error":
+        err = f"timeout after {OPENCODE_TIMEOUT}s" if dur >= OPENCODE_TIMEOUT - 1.5 else "opencode returned no text"
+        note_model_result(model, False, err, duration=dur)
+    else:
+        note_model_result(model, True, duration=dur)
+    chunk({}, finish=finish)
+    if include_usage and usage:
+        handler.sse_write({"id": cid, "object": "chat.completion.chunk", "created": created,
+                           "model": model, "choices": [], "usage": usage})
+    handler.wfile.write(b"data: [DONE]\n\n")
+    handler.wfile.flush()
+
+
+
 # ---------------------------------------------------------------- admin UI
 
 ADMIN_HTML = r"""<!doctype html>
@@ -1983,6 +2266,8 @@ td.email,th.email{max-width:250px;overflow:hidden;text-overflow:ellipsis}
 <div class="tabs">
   <button class="tab active" data-tab="accounts" onclick="switchTab('accounts')">账号管理</button>
   <button class="tab" data-tab="usage" onclick="switchTab('usage')">Token 用量与提示缓存</button>
+  <button class="tab" data-tab="models" onclick="switchTab('models')">可用模型</button>
+  <button class="tab" data-tab="monitor" onclick="switchTab('monitor')">模型监控</button>
 </div>
 
 <!-- ============ 账号管理面板 ============ -->
@@ -2021,11 +2306,6 @@ td.email,th.email{max-width:250px;overflow:hidden;text-overflow:ellipsis}
   <div class="section-title"><h2>事件</h2><span class="kv">自动重登 / 审计留存 · 最近 20 条</span></div>
   <div id="events" class="card events kv">鉴权后查看事件。</div>
 
-  <div class="section-title" style="display:none"><h2>模型目录</h2><span class="kv">可用账号的缓存目录 · 去重</span></div>
-  <div class="table-wrap" style="display:none"><table>
-    <thead><tr><th>模型</th><th>名称</th><th>上下文</th><th>最大</th><th>推理档位</th><th>套餐</th></tr></thead>
-    <tbody id="modelrows"><tr><td colspan="6" class="kv">鉴权后查看模型。</td></tr></tbody>
-  </table></div>
 </div>
 
 <!-- ============ Token 用量面板 ============ -->
@@ -2067,6 +2347,45 @@ td.email,th.email{max-width:250px;overflow:hidden;text-overflow:ellipsis}
     <tbody id="pool-rows"></tbody>
   </table></div>
   <p class="kv note" id="quota-note"></p>
+</div>
+
+<!-- ============ 可用模型面板 ============ -->
+<div class="panel" id="panel-models">
+  <div class="toolbar">
+    <button class="ghost" onclick="load()">刷新列表</button>
+    <input id="model-search" type="text" placeholder="搜索模型 ID / 名称…" oninput="renderModels()" style="min-width:220px">
+    <label class="kv"><input type="checkbox" id="model-free-only" onchange="renderModels()"> 只看免费</label>
+    <span class="kv" id="model-count"></span>
+  </div>
+  <div class="table-wrap"><table aria-label="可用模型">
+    <thead><tr><th>模型 ID</th><th>来源</th><th>名称</th><th>上下文</th><th>推理档位</th><th style="width:64px">操作</th></tr></thead>
+    <tbody id="modelrows"><tr><td colspan="6" class="kv">鉴权后查看模型。</td></tr></tbody>
+  </table></div>
+  <p class="kv note">来源为「免费」的模型由本地 opencode CLI 提供，不占用账号 token；调用时模型名填完整 ID（含 opencode/ 前缀）。可用列表每 5 分钟自动刷新。</p>
+</div>
+
+<!-- ============ 模型监控面板 ============ -->
+<div class="panel" id="panel-monitor">
+  <div class="toolbar">
+    <button class="ghost" onclick="load()">刷新状态</button>
+    <button class="ghost" onclick="probeFreeModels()">检测全部免费模型</button>
+    <label class="kv">筛选 <select id="monitor-filter" onchange="renderMonitor()">
+      <option value="">全部状态</option><option value="usable">可用 / 额度紧张</option>
+      <option value="ok">可用</option><option value="quota_low">额度紧张</option>
+      <option value="quota_exhausted">额度不足</option><option value="failed">不可用 / 超时 / 失败</option>
+      <option value="untested">未检测 / 检测中</option>
+    </select></label>
+    <label class="kv"><input type="checkbox" id="monitor-free-only" onchange="renderMonitor()"> 只看免费</label>
+    <input id="monitor-search" type="text" placeholder="搜索模型 ID / 名称…" oninput="renderMonitor()" style="min-width:200px">
+    <span class="kv" id="monitor-meta"></span>
+  </div>
+  <div class="overview" id="monitor-summary"></div>
+  <div class="table-wrap"><table aria-label="模型监控">
+    <thead><tr><th>模型 ID</th><th>来源</th><th>状态</th><th>可用账号</th><th>额度 / 剩余</th>
+      <th>最近成功</th><th>最近失败</th><th>说明</th><th style="width:72px">操作</th></tr></thead>
+    <tbody id="monitor-rows"><tr><td colspan="9" class="kv">鉴权后查看模型监控。</td></tr></tbody>
+  </table></div>
+  <p class="note">状态来自实时账号额度/冷却信息与最近调用结果：<b>可用</b>表示至少一个账号可路由；<b>额度不足</b>表示提供该模型的账号正在额度/限流冷却或额度已用满；<b>额度紧张</b>表示最紧窗口已用 ≥90% 但尚未耗尽。免费 opencode 模型由后台定时探测（默认每 30 分钟，单次 25 秒超时），也可点「检测」手动测试；免费模型不占用账号额度。</p>
 </div>
 
 <!-- ============ 新增账号弹层 ============ -->
@@ -2122,7 +2441,8 @@ function clearData(){
   $("acctRows").innerHTML='<tr><td colspan="9" class="kv">鉴权后查看账号。</td></tr>';
   $("accountDetail").innerHTML='鉴权后查看账号详情。';$("events").innerHTML="鉴权后查看事件。";
   $("modelrows").innerHTML='<tr><td colspan="6" class="kv">鉴权后查看模型。</td></tr>';
-  for(const id of ["quota-summary","pool-rows","usage-rows","usage-summary","usage-since"])$(id).innerHTML="";
+  $("monitor-rows").innerHTML='<tr><td colspan="9" class="kv">鉴权后查看模型监控。</td></tr>';
+  for(const id of ["quota-summary","pool-rows","usage-rows","usage-summary","usage-since","monitor-summary","monitor-meta"])$(id).innerHTML="";
   $("curPill").textContent="当前账号：—";
   $("authPill").textContent="未鉴权";$("authPill").className="pill";
 }
@@ -2137,6 +2457,10 @@ function switchTab(name){
   document.querySelectorAll(".tab").forEach(t=>t.classList.toggle("active",t.dataset.tab===name));
   $("panel-accounts").classList.toggle("show",name==="accounts");
   $("panel-usage").classList.toggle("show",name==="usage");
+  $("panel-models").classList.toggle("show",name==="models");
+  $("panel-monitor").classList.toggle("show",name==="monitor");
+  if(name==="models")renderModels();
+  if(name==="monitor")renderMonitor();
 }
 function statusOf(a,t){
   if(a.status==="disabled")return["off","已停用"];
@@ -2356,11 +2680,87 @@ function render(d){
     <div class="card tile"><span class="kv">Codex OAuth / SIWC</span><b>${codex} / ${d.accounts.length-codex}</b></div>`;
   renderAccountTable();renderDetail();renderPool();renderUsage();
   $("events").innerHTML=(d.events||[]).map(e=>`<div>${fmtTime(e.ts)} · <b>${esc(e.kind)}</b> · ${esc(e.acct||"")} ${esc(e.email||"")} · ${esc(e.msg||"")}</div>`).join("")||"暂无事件。";
-  $("modelrows").innerHTML=d.models.map(m=>`<tr><td class="mono">${esc(m.id)}</td><td>${esc(m.display_name||"—")}</td>
-    <td>${fmtNum(m.context_window)}</td><td>${fmtNum(m.max_context_window)}</td>
-    <td>${esc((m.supported_reasoning_levels||[]).map(x=>x.effort).join(" / ")||"—")}</td>
-    <td>${esc((m.available_in_plans||[]).join(", ")||"—")}</td></tr>`).join("")||'<tr><td colspan="6" class="kv">暂无模型缓存。</td></tr>';
+  renderModels();
+  renderMonitor();
   tick();
+}
+function renderModels(){
+  if(!DATA)return;
+  const q=($("model-search")?.value||"").trim().toLowerCase();
+  const freeOnly=$("model-free-only")?.checked;
+  let list=(DATA.models||[]).filter(m=>{
+    if(freeOnly&&!m.is_free)return false;
+    if(q&&!((m.id||"").toLowerCase().includes(q)||(m.display_name||"").toLowerCase().includes(q)))return false;
+    return true;
+  });
+  $("model-count").textContent=`共 ${(DATA.models||[]).length} 个 · 显示 ${list.length} 个`;
+  $("modelrows").innerHTML=list.map(m=>{
+    const src=m.is_free?'<span class="pill on" style="background:#12331f;color:#4ade80;border-color:#1f5c39">免费</span>':'<span class="pill">SIWC</span>';
+    return `<tr><td class="mono">${esc(m.id)}</td><td>${src}</td><td>${esc(m.display_name||m.description||"—")}</td>
+    <td>${fmtNum(m.context_window)}</td>
+    <td>${esc((m.supported_reasoning_levels||[]).map(x=>x.effort).join(" / ")||"—")}</td>
+    <td><button class="ghost" onclick="copyModel('${esc(m.id)}')">复制</button></td></tr>`;
+  }).join("")||'<tr><td colspan="6" class="kv">没有匹配的模型。</td></tr>';
+}
+function copyModel(id){
+  const done=()=>msg("已复制模型 ID："+id,true);
+  if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(id).then(done).catch(()=>fallbackCopy(id,done));}
+  else fallbackCopy(id,done);
+}
+function fallbackCopy(id,done){const t=document.createElement("textarea");t.value=id;document.body.appendChild(t);t.select();try{document.execCommand("copy");done();}catch(e){msg("复制失败，请手动复制",false);}document.body.removeChild(t);}
+const MON_CLS={ok:"ok",quota_low:"cool",quota_exhausted:"err",unavailable:"err",timeout:"err",error:"err",untested:"off",probing:"siwc"};
+function monQuotaCell(m){
+  if(m.is_free)return '<span class="kv">免费 · 不占账号额度</span>';
+  const q=m.quota_used_percent;
+  if(Number.isFinite(q)){
+    const cls=q>=90?"rate low":q>=60?"rate mid":"rate";
+    return `<span class="${cls}">已用 ${pct(q)}</span>`+(m.quota_reset_at?`<div class="mini">${fmtReset(m.quota_reset_at-(Date.now()/1000+OFF))}</div>`:"");
+  }
+  return '<span class="kv">— 未提供额度</span>';
+}
+function renderMonitor(){
+  if(!DATA)return;
+  const mon=DATA.monitor;if(!mon)return;
+  const s=mon.summary||{};
+  $("monitor-meta").textContent=`更新于 ${fmtTime(mon.time)} · 每 ${fmtDur(mon.probe_interval)} 自动探测免费模型`+(mon.probing?.length?` · 检测中 ${mon.probing.length}`:"");
+  $("monitor-summary").innerHTML=
+    `<div class="card tile"><span class="kv">可用模型 / 总数</span><b>${fmtNum(s.usable)} / ${fmtNum(s.total)}</b><span class="kv">可用 ${fmtNum(s.ok)} · 额度紧张 ${fmtNum(s.quota_low)}</span></div>`+
+    `<div class="card tile"><span class="kv">额度不足</span><b>${fmtNum(s.quota_exhausted)}</b><span class="kv">额度/限流冷却或已用满</span></div>`+
+    `<div class="card tile"><span class="kv">不可用 / 超时 / 失败</span><b>${fmtNum(s.failed)}</b><span class="kv">账号不可用或最近调用失败</span></div>`+
+    `<div class="card tile"><span class="kv">未检测 / 检测中</span><b>${fmtNum((s.untested||0)+(s.probing||0))}</b><span class="kv">免费模型尚无结果</span></div>`;
+  const f=$("monitor-filter").value,q=($("monitor-search").value||"").trim().toLowerCase(),freeOnly=$("monitor-free-only").checked;
+  const list=(mon.models||[]).filter(m=>{
+    if(freeOnly&&!m.is_free)return false;
+    if(q&&!((m.id||"").toLowerCase().includes(q)||(m.display_name||"").toLowerCase().includes(q)))return false;
+    if(f==="usable")return m.status==="ok"||m.status==="quota_low";
+    if(f==="failed")return m.status==="unavailable"||m.status==="timeout"||m.status==="error";
+    if(f==="untested")return m.status==="untested"||m.status==="probing";
+    if(f)return m.status===f;
+    return true;
+  });
+  const pri={quota_exhausted:0,error:1,timeout:2,unavailable:3,quota_low:4,probing:5,untested:6,ok:7};
+  list.sort((a,b)=>((pri[a.status]??9)-(pri[b.status]??9))||String(a.id).localeCompare(String(b.id)));
+  $("monitor-rows").innerHTML=list.map(m=>{
+    const cls=MON_CLS[m.status]||"off",label=m.status_label||m.status||"—";
+    const src=m.is_free?'<span class="pill on" style="background:#12331f;color:#4ade80;border-color:#1f5c39">免费</span>':'<span class="pill">'+esc(m.owned_by==="codex"?"Codex":"SIWC")+'</span>';
+    const acct=m.is_free?'<span class="kv">—</span>':`<b>${fmtNum(m.accounts_usable)}</b><span class="kv"> / ${fmtNum(m.accounts_total)}</span>`;
+    const lastOk=m.last_ok_at?fmtTime(m.last_ok_at)+(Number.isFinite(m.last_duration)?`<div class="mini">${m.last_duration}s</div>`:""):'<span class="kv">—</span>';
+    const lastFail=m.last_fail_at?fmtTime(m.last_fail_at):'<span class="kv">—</span>';
+    const err=m.last_error?`<div class="mini errcell" title="${esc(m.last_error)}">${esc(m.last_error)}</div>`:"";
+    const act=m.is_free?`<button class="ghost" onclick="probeFreeModels('${esc(m.id)}')">检测</button>`:'<span class="kv">—</span>';
+    return `<tr><td class="mono">${esc(m.id)}</td><td>${src}</td>
+      <td><span class="badge ${cls}">${esc(label)}</span></td>
+      <td>${acct}</td><td>${monQuotaCell(m)}</td><td>${lastOk}</td>
+      <td>${lastFail}${err}</td><td style="max-width:360px;white-space:normal"><span class="kv">${esc(m.status_detail||"—")}</span></td>
+      <td>${act}</td></tr>`;
+  }).join("")||'<tr><td colspan="9" class="kv">没有匹配的模型。</td></tr>';
+}
+async function probeFreeModels(model){
+  try{
+    const r=await api("/admin/monitor/probe","POST",model?{model}:{});
+    msg(r.started?.length?("已开始检测："+r.started.join("、")):"没有可检测的模型（可能正在检测中）",!!r.started?.length);
+    load();
+  }catch(e){msg(e.message,false);}
 }
 function tick(){
   if(!DATA)return;
@@ -2564,6 +2964,20 @@ class Handler(BaseHTTPRequestHandler):
                 fetch_models(a, force=True)  # also captures any rate-limit headers
                 self._send(200, {"ok": True, "quota": q,
                                  "rate_limits": a.get("rate_limits")})
+            elif path == "/admin/monitor/probe":
+                model = body.get("model")
+                if model is not None and (not isinstance(model, str) or not is_opencode_model(model)):
+                    raise ApiError(400, "only opencode/* free models can be probed")
+                if model:
+                    targets = [model]
+                else:
+                    with LOCK:
+                        accts = list(STATE["accounts"])
+                    targets = [m.get("id") for m in all_model_catalog(accts)
+                               if is_opencode_model(m.get("id"))]
+                started = start_monitor_probes(targets)
+                self._send(200, {"ok": True, "started": started,
+                                 "probing": sorted(MONITOR_PROBING)})
             else:
                 self._send(404, {"error": {"message": "not found", "type": "invalid_request_error"}})
         except ApiError as e:
@@ -2582,12 +2996,32 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             if not a.get("models") or now() - a.get("models_fetched_at", 0) > MODEL_CACHE_TTL:
                 fetch_models(a)
-        self._send(200, {"object": "list", "data": aggregate_catalog(accts)})
+        data = all_model_catalog(accts)
+        self._send(200, {"object": "list", "data": data})
 
     def handle_chat(self, body):
         model = body.get("model")
         if not model:
             raise ApiError(400, "'model' is required")
+        if is_opencode_model(model):
+            msgs = body.get("messages")
+            if not isinstance(msgs, list) or not msgs:
+                raise ApiError(400, "'messages' must be a non-empty list")
+            t0 = now()
+            if body.get("stream"):
+                try:
+                    stream_opencode_chat(self, model, msgs,
+                                         bool((body.get("stream_options") or {}).get("include_usage")))
+                except (ConnectionError, TimeoutError):
+                    return
+                log.info("opencode chat model=%s stream=1 dur=%.1fs", model, now() - t0)
+            else:
+                result = aggregate_opencode_chat(model, msgs)
+                self._send(200, result)
+                log.info("opencode chat model=%s stream=0 dur=%.1fs", model, now() - t0)
+            return
+        if not model_allowed(model):
+            raise ApiError(404, f"model '{model}' is not available", "invalid_request_error")
         messages = body.get("messages")
         if not isinstance(messages, list) or not messages:
             raise ApiError(400, "'messages' must be a non-empty list")
@@ -2617,7 +3051,7 @@ class Handler(BaseHTTPRequestHandler):
             if body.get(k) is not None:
                 payload[k] = body[k]
         session = session_route(body, self.headers)
-        a, resp = open_upstream(payload, session)
+        a, resp = open_upstream_monitored(payload, session)
         t0 = now()
         if body.get("stream"):
             try:
@@ -2640,12 +3074,14 @@ class Handler(BaseHTTPRequestHandler):
     def handle_compact(self, body):
         if not isinstance(body.get("model"), str) or not body["model"].strip():
             raise ApiError(400, "'model' is required")
+        if not model_allowed(body["model"]):
+            raise ApiError(404, f"model '{body['model']}' is not available", "invalid_request_error")
         if not isinstance(body.get("input"), (str, list)):
             raise ApiError(400, "'input' must be a string or array")
         if body.get("stream", False) is not False:
             raise ApiError(400, "compaction does not support streaming")
         session = session_route(body, self.headers)
-        a, resp = open_upstream(body, session, compact=True)
+        a, resp = open_upstream_monitored(body, session, compact=True)
         try:
             result = json.load(resp)
         except (ValueError, OSError, IncompleteRead, RecursionError):
@@ -2679,9 +3115,13 @@ class Handler(BaseHTTPRequestHandler):
         payload["store"] = False
         payload["stream"] = True
         client_stream = bool(body.get("stream"))
-        model = payload.get("model", "?")
+        model = payload.get("model")
+        if not isinstance(model, str) or not model:
+            raise ApiError(400, "'model' is required")
+        if not model_allowed(model):
+            raise ApiError(404, f"model '{model}' is not available", "invalid_request_error")
         session = session_route(body, self.headers)
-        a, resp = open_upstream(payload, session)
+        a, resp = open_upstream_monitored(payload, session)
         t0 = now()
         completed = err_msg = None
         try:
@@ -2784,7 +3224,7 @@ def aggregate_catalog(accts):
         models, _ = account_catalog(a, accts)
         for m in models:
             slug = model_slug(m)
-            if not slug or slug in seen:
+            if not slug or slug in seen or not model_allowed(slug):
                 continue
             seen.add(slug)
             entry = {"id": slug, "object": "model",
@@ -2794,6 +3234,268 @@ def aggregate_catalog(accts):
             data.append(entry)
     data.sort(key=lambda x: x["id"])
     return data
+
+
+def opencode_model_catalog(force=False):
+    """Dynamically list free models from `opencode models`, cached. Returns catalog entries."""
+    with LOCK:
+        at = _OPENCODE_CATALOG["at"]
+        if not force and at and now() - at < OPENCODE_CATALOG_TTL and _OPENCODE_CATALOG["models"]:
+            return list(_OPENCODE_CATALOG["models"])
+    try:
+        cp = subprocess.run([OPENCODE_BIN, "models"], capture_output=True, text=True,
+                            timeout=30, cwd=OPENCODE_DIR)
+        slugs = [ln.strip() for ln in cp.stdout.splitlines()
+                 if ln.strip().startswith(OPENCODE_MODEL_PREFIX)]
+    except Exception as e:
+        log.warning("opencode models list failed: %s", e)
+        slugs = []
+    if not slugs:
+        with LOCK:
+            cached = list(_OPENCODE_CATALOG["models"])
+        return cached
+    entries = []
+    for sid in sorted(set(slugs)):
+        slug = sid[len(OPENCODE_MODEL_PREFIX):]
+        entries.append({"id": sid, "object": "model", "owned_by": "opencode",
+                        "display_name": slug, "description": "免费 · 本地 opencode CLI",
+                        "is_free": True})
+    with LOCK:
+        _OPENCODE_CATALOG["at"] = now()
+        _OPENCODE_CATALOG["models"] = entries
+    return list(entries)
+
+
+def all_model_catalog(accts, force_opencode=False):
+    """Union of SIWC account models and dynamic opencode free models."""
+    data = aggregate_catalog(accts)
+    for m in data:
+        m["owned_by"] = "siwc"
+        m["is_free"] = False
+    known = {m.get("id") for m in data}
+    for m in opencode_model_catalog(force=force_opencode):
+        if m["id"] not in known:
+            data.append(m)
+    return data
+
+
+def _monitor_quota_windows(a, stamp):
+    quota = a.get("quota") if isinstance(a.get("quota"), dict) else {}
+    summary = quota.get("summary") if isinstance(quota.get("summary"), dict) else None
+    if not summary:
+        return []
+    checked = reset_time(quota.get("checked_at"))
+    if checked and checked + 2 * QUOTA_EVERY < stamp:
+        return []
+    windows = []
+    for name, label in (("primary", "5h"), ("secondary", "7d")):
+        w = summary.get(name)
+        if not isinstance(w, dict):
+            continue
+        pct = w.get("used_percent")
+        if type(pct) not in (int, float) or not 0 <= pct <= 100:
+            continue
+        reset = reset_time(w.get("reset_at") or w.get("resets_at"))
+        if reset and reset <= stamp:
+            continue
+        windows.append({"window": label, "used_percent": round(float(pct), 1), "reset_at": reset or 0})
+    return windows
+
+
+def _monitor_account_state(a, model, stamp):
+    if a.get("status") == "disabled":
+        return "unavailable", "账号已停用", []
+    if a.get("status") == "relogin":
+        return "unavailable", "待重新登录", []
+    windows = _monitor_quota_windows(a, stamp)
+    err = str(a.get("last_error") or "")
+    cool = a.get("cooldown_until", 0) - stamp
+    if cool > 0:
+        secs = int(cool + 0.999)
+        if _quota_error_text(err):
+            return "quota_exhausted", f"额度不足/限流，冷却 {secs}s" + (f"（{err[:100]}）" if err else ""), windows
+        return "unavailable", f"冷却 {secs}s" + (f"（{err[:100]}）" if err else ""), windows
+    if a.get("expires_at", 0) <= stamp:
+        return "unavailable", "Token 已过期", windows
+    quota = a.get("quota") if isinstance(a.get("quota"), dict) else {}
+    summary = quota.get("summary") if isinstance(quota.get("summary"), dict) else None
+    if isinstance(summary, dict):
+        for item in summary.get("models") or []:
+            if isinstance(item, dict) and item.get("id") == model and item.get("available") is False:
+                until = reset_time(item.get("available_at"))
+                tail = " 至 " + datetime.fromtimestamp(until).strftime("%m-%d %H:%M") if until else ""
+                return "quota_exhausted", "该模型额度/权限不可用" + tail, windows
+        if summary.get("limit_reached") is True or summary.get("allowed") is False:
+            return "quota_exhausted", "上游标记额度已用尽", windows
+    if windows:
+        peak = max(w["used_percent"] for w in windows)
+        if peak >= 100:
+            return "quota_exhausted", f"额度已用满（{peak:.0f}%）", windows
+        if peak >= 90:
+            return "quota_low", f"额度紧张（已用 {peak:.0f}%）", windows
+    return "ok", "", windows
+
+
+MODEL_MONITOR_LABELS = {
+    "ok": "可用", "quota_low": "额度紧张", "quota_exhausted": "额度不足",
+    "unavailable": "不可用", "timeout": "超时", "error": "失败",
+    "untested": "未检测", "probing": "检测中",
+}
+
+
+def model_monitor(accts=None):
+    """Live model availability: account quota/cooldowns + recent call outcomes."""
+    stamp = now()
+    with LOCK:
+        accts = list(STATE["accounts"]) if accts is None else list(accts)
+        catalog = all_model_catalog(accts)
+        health = {k: dict(v) for k, v in MODEL_HEALTH.items() if isinstance(v, dict)}
+        probing = set(MONITOR_PROBING)
+    entries = []
+    for m in catalog:
+        mid = str(m.get("id") or "")
+        item = dict(m)
+        h = health.get(mid) or {}
+        if m.get("is_free") or is_opencode_model(mid):
+            if mid in probing:
+                status, detail = "probing", "正在执行探测…"
+            elif not h.get("last_ok_at") and not h.get("last_fail_at"):
+                status, detail = "untested", "尚未检测；点击检测或等待后台探测"
+            elif (h.get("last_ok_at") or 0) >= (h.get("last_fail_at") or 0):
+                status, detail = "ok", "最近调用成功"
+            elif h.get("last_failure_kind") == "timeout":
+                status, detail = "timeout", h.get("last_error") or "调用超时"
+            else:
+                status, detail = "error", h.get("last_error") or "最近调用失败"
+            offers, usable_offers = [], []
+            percent, reset_at = None, 0
+            source = "opencode"
+        else:
+            offers = []
+            with LOCK:
+                for a in accts:
+                    models, _ = account_catalog(a, accts)
+                    if any(model_slug(x) == mid for x in models):
+                        st, why, windows = _monitor_account_state(a, mid, stamp)
+                        offers.append({"id": a["id"], "type": a["type"], "state": st,
+                                       "detail": why, "quota": windows})
+            ok_offers = [o for o in offers if o["state"] == "ok"]
+            low_offers = [o for o in offers if o["state"] == "quota_low"]
+            exh_offers = [o for o in offers if o["state"] == "quota_exhausted"]
+            usable_offers = ok_offers + low_offers
+            if ok_offers:
+                status = "ok"
+            elif low_offers:
+                status = "quota_low"
+            elif exh_offers:
+                status = "quota_exhausted"
+            else:
+                status = "unavailable"
+            parts = []
+            for o in offers:
+                if o["state"] == "ok":
+                    parts.append(f"{o['id']} 可用")
+                else:
+                    parts.append(f"{o['id']} {o['detail'] or MODEL_MONITOR_LABELS.get(o['state'], o['state'])}")
+            detail = "；".join(parts) if parts else "当前没有账号提供该模型"
+            percent, reset_at = None, 0
+            candidates = []
+            for o in (usable_offers or offers):
+                if o["quota"]:
+                    worst = max(o["quota"], key=lambda w: w["used_percent"])
+                    candidates.append((worst["used_percent"], worst.get("reset_at") or 0))
+            if candidates:
+                percent, reset_at = min(candidates, key=lambda x: x[0])
+            source = "siwc"
+        item.update({
+            "source": source, "status": status,
+            "status_label": MODEL_MONITOR_LABELS.get(status, status),
+            "status_detail": detail[:400],
+            "accounts_total": len(offers), "accounts_usable": len(usable_offers),
+            "account_states": offers,
+            "quota_used_percent": percent, "quota_reset_at": reset_at,
+            "last_ok_at": float(h.get("last_ok_at") or 0),
+            "last_fail_at": float(h.get("last_fail_at") or 0),
+            "last_error": str(h.get("last_error") or "")[:300],
+            "last_checked_at": float(h.get("last_checked_at") or 0),
+            "last_duration": h.get("last_duration"),
+            "last_source": h.get("last_source"),
+            "consecutive_failures": int(h.get("consecutive_failures") or 0),
+            "ok_count": int(h.get("ok_count") or 0),
+            "fail_count": int(h.get("fail_count") or 0),
+        })
+        entries.append(item)
+    counts = Counter(e["status"] for e in entries)
+    summary = {
+        "total": len(entries), "ok": counts["ok"], "quota_low": counts["quota_low"],
+        "quota_exhausted": counts["quota_exhausted"], "unavailable": counts["unavailable"],
+        "timeout": counts["timeout"], "error": counts["error"],
+        "untested": counts["untested"], "probing": counts["probing"],
+    }
+    summary["usable"] = summary["ok"] + summary["quota_low"]
+    summary["failed"] = summary["unavailable"] + summary["timeout"] + summary["error"]
+    return {"time": stamp, "probe_interval": MONITOR_INTERVAL,
+            "probe_timeout": MONITOR_PROBE_TIMEOUT, "probe_enabled": MONITOR_PROBE_ENABLED,
+            "probing": sorted(probing), "summary": summary, "models": entries}
+
+
+def start_monitor_probes(models):
+    """Start one background worker that probes opencode models sequentially."""
+    with LOCK:
+        started = []
+        for mid in models or []:
+            if not is_opencode_model(mid) or mid in MONITOR_PROBING:
+                continue
+            MONITOR_PROBING.add(mid)
+            started.append(mid)
+    if not started:
+        return []
+    def worker():
+        for mid in started:
+            t0 = now()
+            try:
+                aggregate_opencode_chat(mid, [{"role": "user", "content": "只回复：OK"}],
+                                        timeout=MONITOR_PROBE_TIMEOUT, source="probe")
+            except ApiError:
+                pass
+            except Exception as e:
+                log.warning("monitor probe error %s: %s", mid, e)
+                note_model_result(mid, False, f"probe error: {type(e).__name__}: {e}",
+                                  duration=now() - t0, source="probe")
+            finally:
+                with LOCK:
+                    MONITOR_PROBING.discard(mid)
+    threading.Thread(target=worker, daemon=True, name="model-monitor-probe").start()
+    return started
+
+
+def model_monitor_loop():
+    if not MONITOR_PROBE_ENABLED:
+        return
+    time.sleep(10)
+    while True:
+        try:
+            with LOCK:
+                accts = list(STATE["accounts"])
+            catalog = all_model_catalog(accts)
+            stamp = now()
+            due = []
+            with LOCK:
+                for m in catalog:
+                    mid = m.get("id")
+                    if not is_opencode_model(mid) or mid in MONITOR_PROBING:
+                        continue
+                    h = MODEL_HEALTH.get(mid) or {}
+                    last = h.get("last_checked_at") or max(h.get("last_ok_at") or 0,
+                                                           h.get("last_fail_at") or 0)
+                    if last and stamp - last < MONITOR_INTERVAL:
+                        continue
+                    due.append(mid)
+            if due:
+                start_monitor_probes(due)
+        except Exception:
+            log.exception("model monitor loop error")
+        time.sleep(min(60, max(5, MONITOR_INTERVAL // 4)))
 
 
 def admin_status():
@@ -2814,7 +3516,8 @@ def admin_status():
                               rate_limits=a.get("rate_limits"),
                               quota=a.get("quota")) for a in accts],
             "events": list(reversed(STATE.get("events", [])[-20:])),
-            "models": aggregate_catalog(accts),
+            "models": all_model_catalog(accts),
+            "monitor": model_monitor(accts),
         }
 
 
@@ -2860,9 +3563,10 @@ def find_relogin_secrets(email):
 
 
 def run_relogin_browser(a, secrets):
-    """Drive tools/siwc_add_accounts.py in docker; return the callback URL or None."""
+    """Drive siwc_add_accounts.py (docker if available, else host Playwright); return callback URL or None."""
     work = os.path.expanduser(RELOGIN_WORKDIR)
-    if not os.path.exists(os.path.join(work, "siwc_add_accounts.py")):
+    script = os.path.join(work, "siwc_add_accounts.py")
+    if not os.path.exists(script):
         log.warning("relogin: script missing in %s", work)
         return None
     name = f".relogin-{uuid.uuid4().hex}.txt"
@@ -2871,18 +3575,30 @@ def run_relogin_browser(a, secrets):
         with open(tmp, "w", encoding="utf-8") as f:
             f.write("----".join(x for x in secrets if x) + "\n")
         os.chmod(tmp, 0o600)
-        pylibs = os.path.expanduser(
-            f"~/.local/lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages")
-        argv = ["docker", "run", "--rm", "--network", "host",
-                "-v", f"{pylibs}:/pylibs:ro", "-v", f"{work}:/work",
-                "-v", f"{BASE_DIR}:/data:ro", "-e", "HOME=/tmp",
-                "-e", "PYTHONPATH=/pylibs", "--user", f"{os.getuid()}:{os.getgid()}",
-                RELOGIN_IMAGE, "python3", "/work/siwc_add_accounts.py",
-                "--accounts", f"/work/{name}", "--type", a["type"],
-                "--only", secrets[0], "--print-callback", "--attempts", "1"]
-        # systemd user services may lack the docker supplementary group; sg
-        # resolves membership from /etc/group (SupplementaryGroups= needs root).
-        argv = ["sg", "docker", "-c", shlex.join(argv)]
+        if shutil.which("docker"):
+            pylibs = os.path.expanduser(
+                f"~/.local/lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages")
+            argv = ["docker", "run", "--rm", "--network", "host",
+                    "-v", f"{pylibs}:/pylibs:ro", "-v", f"{work}:/work",
+                    "-v", f"{BASE_DIR}:/data:ro", "-e", "HOME=/tmp",
+                    "-e", "PYTHONPATH=/pylibs", "--user", f"{os.getuid()}:{os.getgid()}",
+                    RELOGIN_IMAGE, "python3", "/work/siwc_add_accounts.py",
+                    "--accounts", f"/work/{name}", "--type", a["type"],
+                    "--only", secrets[0], "--print-callback", "--attempts", "1"]
+            # systemd user services may lack the docker supplementary group; sg
+            # resolves membership from /etc/group (SupplementaryGroups= needs root).
+            argv = ["sg", "docker", "-c", shlex.join(argv)]
+        else:
+            # No docker on this host: run the same Playwright script with the host interpreter.
+            argv = [sys.executable, script, "--accounts", tmp, "--type", a["type"],
+                    "--only", secrets[0], "--print-callback", "--attempts", "1",
+                    "--gateway", f"http://127.0.0.1:{PORT}",
+                    "--key-file", CRED_PATH,
+                    "--shots-dir", os.path.join(work, "shots")]
+            proxy = (os.getenv("HTTPS_PROXY") or os.getenv("https_proxy")
+                     or os.getenv("HTTP_PROXY") or os.getenv("http_proxy"))
+            if proxy:
+                argv += ["--proxy", proxy]
         r = subprocess.run(argv, capture_output=True, text=True, timeout=480)
         for ln in r.stdout.splitlines():
             if ln.startswith("CALLBACK "):
@@ -3000,9 +3716,11 @@ def serve():
     httpd.daemon_threads = True
     with LOCK:
         ROUTES.usage.load_totals(USAGE_PATH)
+    load_model_health()
     threading.Thread(target=refresh_loop, daemon=True, name="refresh").start()
     threading.Thread(target=relogin_loop, daemon=True, name="relogin").start()
     threading.Thread(target=quota_loop, daemon=True, name="quota").start()
+    threading.Thread(target=model_monitor_loop, daemon=True, name="model-monitor").start()
     print(f"SIWC gateway listening on http://{BIND_HOST}:{PORT}", flush=True)
     print(f"Admin UI: http://{BIND_HOST}:{PORT}/ (API key auth)", flush=True)
     print(f"Credentials: {CRED_PATH}", flush=True)
